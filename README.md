@@ -54,19 +54,72 @@ Expected output:
 ('eof', 239, 239, b'')
 ```
 
+## Bounded concurrent diagnostics with DiagnosticBatch
+
+`DiagnosticBatch(*, max_active, output_limit)` runs several trusted local diagnostic commands concurrently without a shell, containers or privileges. `max_active` (1–8) bounds the number of jobs that hold a global PTY/device slot at once; `output_limit` (1–65,536) is the fixed per-job byte retention. A batch accepts at most 64 jobs.
+
+`batch.submit(job_id, target, command, *, rows=24, columns=80)` validates its arguments and returns a `DiagnosticJob` handle immediately. Each started job gets a real raw-mode PTY whose initial window size the command can query, with stdout and stderr collected through that single PTY. The root command runs as the leader of its own session and process group; every descendant stays in that group. Two scheduling rules apply:
+
+- **Global slots:** at most `max_active` jobs are active at the same time.
+- **Target exclusivity:** a `target` names a device. Jobs on the same target run strictly in submission order. When a target's queued head cannot start because the device is busy, the scheduler skips it and starts free-target jobs into the remaining global slots.
+
+A root command may exit while a background helper keeps operating the device (even after closing its PTY descriptors). Neither the root exit nor PTY EOF alone frees the device: the slot is released only once every process in the job's group has stopped, the PTY's readable tail has been captured and the session descriptors are closed. Helpers that exit naturally advance scheduling on their own. After the root exits, the set of surviving helpers is frozen; any process spawned into the group afterwards is killed, so no new work can begin once the root is gone.
+
+`job.state()` is one of `queued`, `running` (including teardown) or `finished`. `job.wait(*, timeout=2)` returns an immutable result dict — `outcome` is `exited`, `start_failed` or `cancelled`; `exit_code` is the root's real exit value (a negative signal number when it was terminated by a signal), or `None` for a start failure or a queued cancellation; `output` holds the last `output_limit` captured bytes and `dropped_bytes` counts what the retention cap discarded. Retention is a fixed-size ring, so retained memory never grows with the total output. `job.cancel()` returns `True` once for the first accepted cancellation of an unfinished job and `False` otherwise; cancelling an active job terminates the whole group (`SIGTERM`, then `SIGKILL` after a grace period), finishing teardown within three seconds even for `SIGTERM`-ignoring helpers. A root that exited naturally keeps its real exit value under a `cancelled` outcome.
+
+Minimal runnable example (`python3 -B demo_batch.py`):
+
+```python
+import sys
+from terminal_session import DiagnosticBatch
+
+with DiagnosticBatch(max_active=2, output_limit=2048) as batch:
+    # A binary that cannot be executed is reported, not raised, and its
+    # slot is released so later jobs can still be scheduled.
+    broken = batch.submit('pump-bad', 'pump',
+                          ['/nonexistent/diagnostic-tool', '--flag'])
+    healthy = batch.submit('fan-check', 'fan',
+                           [sys.executable, '-B', '-c', 'print("fan nominal")'])
+    print(broken.wait(timeout=5)['outcome'])   # 'start_failed', exit_code None
+    print(healthy.wait(timeout=5)['output'])   # b'fan nominal\n'
+
+    soak = batch.submit('pump-soak', 'pump',
+                        [sys.executable, '-B', '-c', 'import time; time.sleep(30)'])
+    soak.cancel()                              # True on the first acceptance
+    soak.cancel()                              # False afterwards
+    print(soak.wait(timeout=5)['outcome'])     # 'cancelled'
+# Handles remain readable after close(); repeated waits return equal dicts.
+```
+
+Expected output:
+
+```text
+start_failed
+b'fan nominal\n'
+True
+False
+cancelled
+```
+
+`batch.close()` (also used by the context manager) is idempotent: it rejects further submissions, cancels queued jobs without starting them, cancels and fully tears down every active job, and returns only after all of that completes. Handles returned before close still expose their final results afterwards.
+
 ## Run locally
 
-Python 3.9+ with the standard library on a POSIX system providing `/dev/ptmx` or the platform equivalent. The demo starts an included synthetic worker that checks its terminal and reports its actual viewport.
+Python 3.9+ with the standard library. `TerminalSession` and `TerminalRelay` work on a POSIX system providing `/dev/ptmx` or the platform equivalent; `DiagnosticBatch` is a Linux interface and additionally uses `/proc` to track each job's process group. The demos start included synthetic workers that check their terminals and report their actual viewport.
 
 ```sh
 python3 -m venv .venv
 .venv/bin/python -m pip check
 .venv/bin/python -B -m unittest -v
 .venv/bin/python -B demo.py
+.venv/bin/python -B demo_relay.py
+.venv/bin/python -B demo_batch.py
 ```
 
-Expected demonstration output:
+Expected `demo.py` output:
 
 ```text
 ready=24x80 resized=40x100 final_output=drained exit=0 post_exit_input=rejected
 ```
+
+The batch acceptance tests drive real subprocesses (including a `SIGTERM`-ignoring helper that closes its PTY descriptors) and observe process lifetimes directly through `/proc`, rather than trusting the job state fields alone.
