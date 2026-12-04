@@ -103,6 +103,60 @@ cancelled
 
 `batch.close()` (also used by the context manager) is idempotent: it rejects further submissions, cancels queued jobs without starting them, cancels and fully tears down every active job, and returns only after all of that completes. Handles returned before close still expose their final results afterwards.
 
+## Two-reader crosscheck before a device state change
+
+`batch.submit_crosscheck(job_id, target, channels, primary, witness, verify, *, scratch_dir, rows=24, columns=80)` validates its arguments and returns a crosscheck handle immediately. It counts as one of the batch's 64 submissions, shares the same `job_id`/target/ordering space as ordinary jobs, and raises `ValueError` (without creating a job) for the same invalid-argument, duplicate-ID and capacity cases as `submit`. `channels` is an integer from 1 to 524,288 (booleans are rejected), and `scratch_dir` is a string or `os.PathLike` naming an existing local directory used only for this check's temporary report files. The three commands are trusted local argv validated with the ordinary argv rules.
+
+The whole check occupies `target` continuously from submission until final teardown. Earlier ordinary jobs on that target run first; later ones wait even when a global PTY slot is free, while jobs on other targets still take free slots. The three stages run strictly in order — `primary`, then `witness`, then at most one `verify` — each in its own real raw PTY with the existing process-group teardown and PTY-tail retention rules, and each stage only acquires a PTY slot when it is actually ready to run (the device is held across the gaps). It works with `max_active=1`.
+
+`primary` and `witness` each receive an independent writable descriptor named by `DIAGNOSTIC_SAMPLE_FD`. Reports are streams of 5-byte records: four little-endian unsigned address bytes plus one status byte (`0` or `1`). Each side must report every address from `0` to `channels-1` exactly once, in any order, and write boundaries need not align with records; only bytes on the report descriptor are compared, while PTY output is captured normally. A side is valid only when its report channel ends, every record is in range with a legal status and no duplicates or missing/extra data, the channel read did not fail, and the stage itself finished with exit value 0. Invalid, truncated, duplicate or unreadable reports make that side invalid even though its real process and PTY result is kept. The primary must finish validly before the witness starts; a missing, failed or invalid side makes the check `indeterminate` and forbids any verify, so a half-received report can never drive one.
+
+When both sides are valid, their statuses are compared in the calling Python process. If every address agrees the check ends as a match and `verify` never runs. Otherwise the smallest differing address is selected and passed to `verify` (which gets no report descriptor) as the decimal `DIAGNOSTIC_MISMATCH_CHANNEL`, before any ordinary diagnostic can modify the device. Temporary report bytes live under `scratch_dir`, never accumulating more than 6 MiB, and are removed before the final result is published or returned; a maximum-size check keeps the Python-heap peak increase under 4 MiB.
+
+`handle.state()`, `handle.wait(*, timeout=2)` and `handle.cancel()` follow the ordinary job's state names, timeout range and first-cancel return value; started stages and the gaps between them are all `running`. `wait` returns an immutable dict — repeated waits return independent copies — with `verdict`, `reason`, `channel` and `primary`/`witness`/`verify` stage results. An attempted stage carries the ordinary result format (including `start_failed`); an unattempted stage is `None`.
+
+- `verdict='match'` — both reports valid and identical; `reason` and `channel` are `None`, `verify` is `None`.
+- `verdict='mismatch'` — both valid with a difference; `channel` is the smallest differing address. `reason=None` when verify exited 0, otherwise `verify_failed`; the proven difference and verify's real result are both retained.
+- `verdict='indeterminate'` — a side could not start, exited non-zero (`primary_failed`/`witness_failed`) or exited 0 with an invalid report (`primary_invalid`/`witness_invalid`); `channel` is `None` and verify never runs.
+- `verdict='cancelled'` — cancellation accepted before the final result; `reason`/`channel` are `None`, finished stages keep their real results, and a queued cancellation starts nothing. The device changes hands only after the current process group stops, the PTY tail is handled and descriptors close.
+
+Minimal runnable example (`python3 -B demo_crosscheck.py`), using the included `crosscheck_worker.py`:
+
+```python
+import json, sys, tempfile
+from terminal_session import DiagnosticBatch
+
+workdir = tempfile.mkdtemp()
+scratch = tempfile.mkdtemp(dir=workdir)
+channels = 8
+primary_states = [0, 1, 0, 1, 1, 0, 1, 0]
+device = f'{workdir}/device.json'
+json.dump(primary_states, open(device, 'w'))
+
+def spec(name, states, order, **kw):
+    path = f'{workdir}/{name}'
+    data = {'channels': channels,
+            'records': [[a, states[a]] for a in order], 'chunk_size': 3}
+    data.update(kw)
+    json.dump(data, open(path, 'w'))
+    return path
+
+py = sys.executable
+worker = 'crosscheck_worker.py'
+with DiagnosticBatch(max_active=2, output_limit=2048) as batch:
+    witness_states = list(primary_states)
+    witness_states[2] ^= 1            # a real difference at channel 2
+    check = batch.submit_crosscheck(
+        'rack-check', 'rack-a', channels,
+        [py, '-B', worker, 'sample', spec('p.json', primary_states, range(channels))],
+        [py, '-B', worker, 'sample', spec('w.json', witness_states, reversed(range(channels)))],
+        [py, '-B', worker, 'verify', device, f'{workdir}/verify.log'],
+        scratch_dir=scratch)
+    result = check.wait(timeout=10)
+    print(result['verdict'], result['reason'], result['channel'])
+    # mismatch None 2  -> verify ran once on the smallest differing channel
+```
+
 ## Rotating one controlling terminal with JobControlTerminal
 
 One console window may have to serve several interactive diagnostics in turn. `JobControlTerminal(*, rows=24, columns=80)` owns a single pseudoterminal whose slave is a genuine controlling terminal. A private session leader forms the idle foreground process group while no job owns the console, so the console always has a real foreground group. Each started job runs in its own process group and takes the foreground while it owns the console. Stopping a job saves its complete termios and hands the console back to the idle group in the initial modes (`ICANON`, `ECHO`, `ISIG`, `VINTR` = Ctrl-C, `VSUSP` = Ctrl-Z), so the next program never inherits the previous one's terminal settings, and the paused program is restored exactly when resumed.

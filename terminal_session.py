@@ -5,10 +5,12 @@ import math
 import os
 import pty
 import select
+import shutil
 import signal
 import socket
 import struct
 import subprocess
+import tempfile
 import termios
 import threading
 import time
@@ -523,6 +525,11 @@ class DiagnosticJob:
         self._pgid = None
         self._ring = None
         self._captured_end = 0
+        # Optional independent report channel (crosscheck primary/witness).
+        # A _ReportCapture owns the read end; the child gets the write end.
+        self._report = None
+        self._report_read_fd = None
+        self._report_write_fd = None
 
     def state(self):
         with self._cond:
@@ -616,12 +623,15 @@ class DiagnosticJob:
                 return False
         size = TerminalSession._size(self._rows, self._columns)
         master, slave = pty.openpty()
+        child_env = None
+        # _CrosscheckPhase.attach_report already registers the report write
+        # end in _pass_fds, so pass it through exactly once.
+        extra_pass = list(self._pass_fds)
         try:
             tty.setraw(slave)
             ioctl(slave, termios.TIOCSWINSZ, size)
             os.set_blocking(master, False)
-            child_env = None
-            if self._env_extra:
+            if self._env_extra or self._report_write_fd is not None:
                 child_env = dict(os.environ)
                 child_env.update(self._env_extra)
             try:
@@ -632,7 +642,7 @@ class DiagnosticJob:
                     stderr=slave,
                     close_fds=True,
                     start_new_session=True,
-                    pass_fds=self._pass_fds,
+                    pass_fds=tuple(extra_pass),
                     env=child_env,
                 )
             except (OSError, ValueError, subprocess.SubprocessError):
@@ -658,6 +668,11 @@ class DiagnosticJob:
         self._child = child
         self._pgid = child.pid  # session leader: its PID is the process group ID
         self._ring = bytearray(batch._output_limit)
+        if self._report_read_fd is not None:
+            # The child owns its own write end; close the parent's copy.
+            os.close(self._report_write_fd)
+            self._report_write_fd = None
+            os.set_blocking(self._report_read_fd, False)
         with self._cond:
             self._state = self.RUNNING
             if self._cancel_requested:
@@ -670,6 +685,7 @@ class DiagnosticJob:
         batch = self._batch
         master = self._master
         pgid = self._pgid
+        report_fd = self._report_read_fd
         root_seen_exit = False
         allowed = None          # frozen auxiliary PID set once the root exits
         try:
@@ -681,6 +697,8 @@ class DiagnosticJob:
                     if data:
                         with self._cond:
                             self._append(memoryview(data))
+                    if report_fd is not None:
+                        self._pump_report(report_fd)
                     if not root_seen_exit and self._child.poll() is not None:
                         root_seen_exit = True
                         # Only helpers already running may remain; freeze the
@@ -708,10 +726,13 @@ class DiagnosticJob:
                     # the kernel PTY buffer as the group goes empty.
                     if not alive:
                         self._drain_tail(master, settle=0.1)
+                        if report_fd is not None:
+                            self._pump_report(report_fd)
                         self._finalize()
                         return
                     if not data:
-                        select.select([master], [], [], 0.1)
+                        watch = [master] if report_fd is None else [master, report_fd]
+                        select.select(watch, [], [], 0.1)
                 except Exception:
                     # Never strand a slot without a published result: kill
                     # whatever remains and finalize on the next iteration.
@@ -720,10 +741,36 @@ class DiagnosticJob:
                         self._finalize()
                         return
         finally:
-            with batch._cond:
-                if batch._active.pop(self.target, None) is not None:
-                    batch._active_count -= 1
-                batch._cond.notify_all()
+            self._release_slot()
+
+    def _release_slot(self):
+        """Give back the global PTY slot and, for plain jobs, the device."""
+        batch = self._batch
+        with batch._cond:
+            if batch._active.pop(self.target, None) is not None:
+                batch._active_count -= 1
+            # A plain job owns its device for exactly its one running stage.
+            batch._devices.pop(self.target, None)
+            batch._cond.notify_all()
+
+    def _pump_report(self, fd):
+        """Move every byte currently readable on the report channel to disk."""
+        capture = self._report
+        while True:
+            try:
+                chunk = os.read(fd, 65536)
+            except BlockingIOError:
+                return
+            except OSError:
+                # A read failure invalidates the report. The process and its
+                # PTY result are still finalized by the normal machinery.
+                capture.note_read_error()
+                return
+            if not chunk:
+                # The last writer closed: the report channel has ended.
+                capture.mark_eof()
+                return
+            capture.ingest(chunk)
 
     def _terminate_group(self, pgid):
         """SIGTERM with a grace period, then SIGKILL; reap the direct child.
@@ -785,12 +832,497 @@ class DiagnosticJob:
         if self._slave is not None:
             os.close(self._slave)
             self._slave = None
+        if self._report_read_fd is not None:
+            # One last sweep; if the writer never closed the channel, EOF has
+            # not been seen and the capture stays invalid (truncated report).
+            self._pump_report(self._report_read_fd)
+            os.close(self._report_read_fd)
+            self._report_read_fd = None
         if self._child.poll() is None:
             self._child.wait()
         exit_code = self._child.returncode
         with self._cond:
             outcome = 'cancelled' if self._cancel_accepted else 'exited'
             self._publish_locked(outcome, exit_code)
+
+
+class _ReportCapture:
+    """Stream one 5-byte-record diagnostic report off a pipe onto scratch.
+
+    The raw bytes are written straight to a scratch file so a maximum-size
+    report (524,288 records) never has to live in the Python heap. Validation
+    needs only two channel-sized bytearrays (one status byte per address and
+    one "seen" marker); bytes that are already known to make the report
+    invalid are no longer parsed or stored.
+    """
+
+    __slots__ = ('_channels', '_file', '_path', '_seen', '_statuses',
+                 '_carry', '_total', '_eof', '_read_failed',
+                 '_oversized', '_bad_status', '_out_of_range', '_duplicate')
+
+    def __init__(self, channels, path):
+        self._channels = channels
+        # Binary buffered writer keeps large reports cheap while the monitor
+        # thread still flushes each chunk promptly enough to bound pipe data.
+        self._file = open(path, 'wb', buffering=1 << 16)
+        self._path = path
+        self._seen = bytearray(channels)
+        self._statuses = bytearray(channels)
+        self._carry = b''
+        self._total = 0
+        self._eof = False
+        self._read_failed = False
+        self._oversized = False
+        self._bad_status = False
+        self._out_of_range = False
+        self._duplicate = False
+
+    @property
+    def path(self):
+        return self._path
+
+    def note_read_error(self):
+        self._read_failed = True
+
+    def mark_eof(self):
+        self._eof = True
+
+    def ingest(self, chunk):
+        # Called only from the owning monitor thread.
+        if self._read_failed:
+            return
+        if self._total < self._channels * 5:
+            room = self._channels * 5 - self._total
+            self._file.write(chunk[:room])
+            if len(chunk) > room:
+                self._oversized = True
+        else:
+            self._oversized = True
+        self._total += len(chunk)
+        # Stop parsing as soon as validity is already settled negatively:
+        # continuing would just burn CPU on an already-condemned report.
+        if (self._oversized or self._bad_status or self._out_of_range
+                or self._duplicate):
+            return
+        data = self._carry + chunk
+        usable = len(data) - len(data) % 5
+        tail = data[usable:]
+        for offset in range(0, usable, 5):
+            record = data[offset:offset + 5]
+            address = int.from_bytes(record[:4], 'little')
+            status = record[4]
+            if address >= self._channels:
+                self._out_of_range = True
+                return
+            if status not in (0, 1):
+                self._bad_status = True
+                return
+            if self._seen[address]:
+                self._duplicate = True
+                return
+            self._seen[address] = 1
+            self._statuses[address] = status
+        self._carry = bytes(tail)
+
+    def finish(self):
+        """Close the scratch file and return (valid, reason, statuses)."""
+        if self._file is not None:
+            try:
+                self._file.flush()
+                self._file.close()
+            finally:
+                self._file = None
+        reason = None
+        if self._read_failed:
+            reason = 'read_failed'
+        elif not self._eof:
+            reason = 'truncated'
+        elif self._oversized or self._total > self._channels * 5:
+            reason = 'extra_data'
+        elif self._total != self._channels * 5 or self._carry:
+            reason = 'truncated'
+        elif self._out_of_range:
+            reason = 'out_of_range'
+        elif self._bad_status:
+            reason = 'bad_status'
+        elif self._duplicate:
+            reason = 'duplicate'
+        elif self._seen.count(0):
+            reason = 'missing_address'
+        valid = reason is None
+        return valid, reason, self._statuses if valid else None
+
+    def close_file(self):
+        if self._file is not None:
+            try:
+                self._file.close()
+            finally:
+                self._file = None
+
+
+class _CrosscheckPhase(DiagnosticJob):
+    """One primary/witness/verify stage of a crosscheck.
+
+    Releasing the global PTY slot at the end of a stage must not release the
+    device: the owning :class:`CrosscheckJob` keeps its long-lived
+    ``batch._devices[target]`` reservation for the whole crosscheck and only
+    gives the device back at the very end. A phase therefore returns the slot
+    counter and clears its running-stage marker, but never touches
+    ``_devices``.
+    """
+
+    def __init__(self, crosscheck, label, command, report=None):
+        super().__init__(crosscheck._batch, f'{crosscheck.job_id}:{label}',
+                         crosscheck.target, list(command),
+                         crosscheck._rows, crosscheck._columns)
+        self._crosscheck = crosscheck
+        self._label = label
+        self._report = report
+        self._report_read_fd = None
+        self._report_write_fd = None
+
+    def attach_report(self):
+        read_fd, write_fd = os.pipe()
+        self._report_read_fd = read_fd
+        self._report_write_fd = write_fd
+        self._env_extra['DIAGNOSTIC_SAMPLE_FD'] = str(write_fd)
+        self._pass_fds = (write_fd,)
+
+    def _start(self):
+        if self._report is not None and self._report_read_fd is None:
+            self.attach_report()
+        try:
+            started = super()._start()
+        except BaseException:
+            self._close_report_fds()
+            if self._report is not None:
+                self._report.close_file()
+            raise
+        if not started:
+            # No monitor thread exists for a start failure; release this
+            # stage's slot ourselves and keep the device with the crosscheck.
+            self._close_report_fds()
+            if self._report is not None:
+                self._report.close_file()
+            self._release_slot()
+        return started
+
+    def _close_report_fds(self):
+        for attr in ('_report_write_fd', '_report_read_fd'):
+            fd = getattr(self, attr)
+            if fd is not None:
+                try:
+                    os.close(fd)
+                except OSError:
+                    pass
+                setattr(self, attr, None)
+
+    def _release_slot(self):
+        batch = self._batch
+        with batch._cond:
+            # Return the PTY slot and clear the running-stage marker, but only
+            # if it still names this crosscheck. The long-lived device
+            # reservation in batch._devices is intentionally untouched.
+            if batch._active.get(self.target) is self._crosscheck:
+                batch._active.pop(self.target, None)
+            batch._active_count -= 1
+            batch._cond.notify_all()
+
+
+class CrosscheckJob(DiagnosticJob):
+    """Handle for a three-stage primary/witness/verify crosscheck."""
+
+    MAX_CHANNELS = 1 << 19           # 524,288
+    _STORAGE_CAP = 6 * 1024 * 1024   # 6 MiB of on-disk report data
+
+    def __init__(self, batch, job_id, target, channels, primary, witness,
+                 verify, scratch_dir, rows, columns):
+        super().__init__(batch, job_id, target, primary, rows, columns)
+        self._channels = channels
+        self._primary_argv = list(primary)
+        self._witness_argv = list(witness)
+        self._verify_argv = list(verify)
+        self._scratch_dir = scratch_dir
+        self._driver_cond = threading.Condition()
+        self._wants_slot = False     # checked by the scheduler under batch._cond
+        self._slot_granted = False
+        self._slot_held = False
+        self._current_phase = None
+        self._work_dir = None
+        self._scratch_files = []
+        # Set only after every scratch file and the work directory are gone,
+        # so a published result is never readable while temp data still exists.
+        self._cleanup_done = threading.Event()
+        threading.Thread(target=self._run,
+                         name=f'CrosscheckJob.{job_id}', daemon=True).start()
+
+    # -- handle API -----------------------------------------------------
+
+    def wait(self, *, timeout=2):
+        """Return an immutable deep copy of the crosscheck result dict."""
+        _batch_timeout(timeout)
+        deadline = time.monotonic() + timeout
+        with self._cond:
+            if self._result is None:
+                self._cond.wait(timeout)
+            if self._result is None:
+                raise TimeoutError(f'job {self.job_id!r} has no final result yet')
+            result = dict(self._result)
+            for stage in ('primary', 'witness', 'verify'):
+                if result[stage] is not None:
+                    result[stage] = dict(result[stage])
+        # Block until the driver's scratch cleanup has actually finished, so
+        # a returned result never coexists with leftover temporary data.
+        remaining = max(0.0, deadline - time.monotonic())
+        if not self._cleanup_done.wait(timeout=remaining):
+            raise TimeoutError(f'job {self.job_id!r} cleanup has not finished')
+        return result
+
+    def cancel(self):
+        """Accept the first cancellation of an unfinished crosscheck."""
+        batch = self._batch
+        with batch._cond:
+            if batch._closed:
+                return False
+            with self._cond:
+                if self._state == self.FINISHED or self._cancel_requested:
+                    return False
+                self._cancel_requested = True
+                self._cancel_accepted = True
+                queued = self._state == self.QUEUED
+                if queued:
+                    self._publish_result('cancelled', None, None,
+                                         None, None, None)
+                phase = self._current_phase
+            if phase is not None:
+                # Propagate into the running stage; its group teardown drives
+                # the driver. The stage keeps its real process/PTY result.
+                phase.cancel()
+            with self._driver_cond:
+                self._driver_cond.notify_all()
+            if queued:
+                # A queued cancellation may already hold a granted slot.
+                self._release_granted_slot()
+                batch._cond.notify_all()
+        return True
+
+    # -- driver thread --------------------------------------------------
+
+    def _run(self):
+        try:
+            self._work_dir = tempfile.mkdtemp(prefix=f'{self.job_id}-',
+                                              dir=self._scratch_dir)
+            self._drive()
+        except BaseException:
+            # Never strand a device or publish twice.
+            with self._cond:
+                if self._result is None:
+                    self._publish_result('indeterminate', 'primary_failed',
+                                         None, None, None, None)
+        finally:
+            for path in list(self._scratch_files):
+                try:
+                    os.unlink(path)
+                except OSError:
+                    pass
+            if self._work_dir is not None:
+                shutil.rmtree(self._work_dir, ignore_errors=True)
+            self._release_device()
+            self._cleanup_done.set()
+
+    def _release_device(self):
+        batch = self._batch
+        with batch._cond:
+            # Release the crosscheck's long-lived device reservation. The
+            # last PTY slot was already returned by the stage's
+            # _release_slot, so this never moves the slot counter itself.
+            batch._devices.pop(self.target, None)
+            # Only a still-outstanding grant needs a counter release here.
+            # _acquire_slot returns a grant itself when a cancellation races,
+            # at which point _slot_granted is already False.
+            if self._slot_granted and not self._slot_held:
+                self._slot_granted = False
+                self._wants_slot = False
+                batch._active_count -= 1
+            batch._cond.notify_all()
+
+    def _acquire_slot(self):
+        """Compete for a PTY slot at this crosscheck's submission position."""
+        batch = self._batch
+        with self._driver_cond:
+            if self._cancel_requested:
+                return False
+        with batch._cond:
+            self._wants_slot = True
+            batch._cond.notify_all()
+            while not self._slot_granted:
+                if self._cancel_requested or batch._closed:
+                    self._wants_slot = False
+                    return False
+                batch._cond.wait(timeout=0.2)
+            # A cancellation can land in the same instant the scheduler
+            # granted the slot: hand it back untouched and start nothing.
+            self._wants_slot = False
+            self._slot_granted = False
+            if self._cancel_requested or batch._closed:
+                batch._active_count -= 1
+                return False
+            self._slot_held = True
+        return True
+
+    def _release_granted_slot(self):
+        # Called with batch._cond held. Idempotent: the driver's final
+        # teardown may also observe the granted-but-unstarted slot.
+        if self._slot_granted and not self._slot_held:
+            self._slot_granted = False
+            self._wants_slot = False
+            self._batch._active_count -= 1
+
+    def _make_capture(self, label):
+        path = os.path.join(self._work_dir, f'{label}.report')
+        self._scratch_files.append(path)
+        return _ReportCapture(self._channels, path)
+
+    def _drive(self):
+        if self._cancel_requested:
+            with self._cond:
+                self._publish_result('cancelled', None, None, None, None, None)
+            return
+        capture = self._make_capture('primary')
+        primary = _CrosscheckPhase(self, 'primary', self._primary_argv, capture)
+        if not self._acquire_slot():
+            with self._cond:
+                self._publish_result('cancelled', None, None, None, None, None)
+            return
+        self._run_phase(primary)
+        primary_result, primary_valid, primary_reason, primary_statuses = (
+            self._finish_stage(primary, capture))
+        if primary_result is None or self._cancel_requested:
+            self._publish_cancelled(primary_result, None, None)
+            return
+        if not primary_valid:
+            reason = f'primary_{self._invalid_reason(primary_result, primary_reason)}'
+            with self._cond:
+                self._publish_result('indeterminate', reason, None,
+                                     primary_result, None, None)
+            return
+
+        capture = self._make_capture('witness')
+        witness = _CrosscheckPhase(self, 'witness', self._witness_argv, capture)
+        if not self._acquire_slot():
+            with self._cond:
+                self._publish_result('cancelled', None, None,
+                                     primary_result, None, None)
+            return
+        self._run_phase(witness)
+        witness_result, witness_valid, witness_reason, witness_statuses = (
+            self._finish_stage(witness, capture))
+        if witness_result is None or self._cancel_requested:
+            self._publish_cancelled(primary_result, witness_result, None)
+            return
+        if not witness_valid:
+            reason = f'witness_{self._invalid_reason(witness_result, witness_reason)}'
+            with self._cond:
+                self._publish_result('indeterminate', reason, None,
+                                     primary_result, witness_result, None)
+            return
+
+        # In-process comparison of the two complete, valid reports.
+        mismatch = self._first_mismatch(primary_statuses, witness_statuses)
+        if mismatch is None:
+            with self._cond:
+                self._publish_result('match', None, None,
+                                     primary_result, witness_result, None)
+            return
+
+        verify = _CrosscheckPhase(self, 'verify', self._verify_argv)
+        verify._env_extra['DIAGNOSTIC_MISMATCH_CHANNEL'] = str(mismatch)
+        if not self._acquire_slot():
+            # A cancellation before the verify ever starts: cancelled results
+            # always publish channel=None, while finished stages stay real.
+            with self._cond:
+                self._publish_result('cancelled', None, None,
+                                     primary_result, witness_result, None)
+            return
+        self._run_phase(verify)
+        verify_result = self._await_phase(verify)
+        if self._cancel_requested or verify_result is None:
+            self._publish_cancelled(primary_result, witness_result,
+                                    verify_result)
+            return
+        reason = None if (verify_result['outcome'] == 'exited'
+                          and verify_result['exit_code'] == 0) else 'verify_failed'
+        with self._cond:
+            # The proven mismatch and the verify stage's real result are both
+            # retained even when the verify itself failed.
+            self._publish_result('mismatch', reason, mismatch,
+                                 primary_result, witness_result, verify_result)
+
+    @staticmethod
+    def _invalid_reason(stage_result, report_reason):
+        """Distinguish a failed stage from a stage whose report was invalid."""
+        if stage_result['outcome'] == 'start_failed' or (
+                stage_result['outcome'] == 'exited'
+                and stage_result['exit_code'] != 0):
+            return 'failed'
+        return 'invalid'
+
+    def _finish_stage(self, phase, capture):
+        """Wait for the stage, close its capture; (result, valid, reason, statuses)."""
+        result = self._await_phase(phase)
+        valid, reason, statuses = capture.finish()
+        succeeded = (result['outcome'] == 'exited'
+                     and result['exit_code'] == 0 and not self._cancel_accepted)
+        return result, valid and succeeded, reason, statuses
+
+    def _await_phase(self, phase):
+        """Wait for a stage without bounding its real runtime."""
+        while True:
+            try:
+                return phase.wait(timeout=30)
+            except TimeoutError:
+                continue
+
+    @staticmethod
+    def _first_mismatch(primary_statuses, witness_statuses):
+        for address in range(len(primary_statuses)):
+            if primary_statuses[address] != witness_statuses[address]:
+                return address
+        return None
+
+    def _run_phase(self, phase):
+        # _acquire_slot already hands the slot back without starting when a
+        # cancellation raced the grant; reaching here means the stage runs.
+        with self._cond:
+            self._state = self.RUNNING
+            self._current_phase = phase
+        started = phase._start()
+        if not started:
+            # start_failed: its result is already published and the slot was
+            # released inside _CrosscheckPhase._start.
+            self._slot_held = False
+        else:
+            self._await_phase(phase)
+            self._slot_held = False
+
+    def _publish_cancelled(self, primary, witness, verify, channel=None):
+        with self._cond:
+            self._publish_result('cancelled', None, channel,
+                                 primary, witness, verify)
+
+    def _publish_result(self, verdict, reason, channel,
+                        primary, witness, verify):
+        # Called with self._cond held.
+        self._result = {
+            'verdict': verdict,
+            'reason': reason,
+            'channel': channel,
+            'primary': primary,
+            'witness': witness,
+            'verify': verify,
+        }
+        self._state = self.FINISHED
+        self._cond.notify_all()
 
 
 class DiagnosticBatch:
@@ -819,7 +1351,11 @@ class DiagnosticBatch:
         self._cond = threading.Condition()
         self._jobs = []
         self._by_id = set()
-        self._active = {}          # target -> DiagnosticJob holding the device
+        # target -> the job currently allowed to touch that device. A running
+        # plain job owns its device; a crosscheck reserves its device for the
+        # whole check, including the gaps between its PTY stages.
+        self._devices = {}
+        self._active = {}          # target -> DiagnosticJob holding a PTY slot
         self._active_count = 0
         self._closed = False
         self._scheduler = threading.Thread(
@@ -862,21 +1398,68 @@ class DiagnosticBatch:
             self._cond.notify_all()
         return job
 
+    def submit_crosscheck(self, job_id, target, channels, primary, witness,
+                          verify, *, scratch_dir, rows=24, columns=80):
+        """Validate and enqueue a three-stage crosscheck; returns its handle."""
+        self._validate_label(job_id, 'job_id')
+        self._validate_label(target, 'target')
+        if type(channels) is not int or not 1 <= channels <= CrosscheckJob.MAX_CHANNELS:
+            raise ValueError('channels must be an integer between 1 and 524288')
+        primary_argv = DiagnosticBatch._validate_command(primary)
+        witness_argv = DiagnosticBatch._validate_command(witness)
+        verify_argv = DiagnosticBatch._validate_command(verify)
+        TerminalSession._size(rows, columns)  # raises ValueError for bad sizes
+        if not isinstance(scratch_dir, (str, os.PathLike)):
+            raise ValueError('scratch_dir must be a string or os.PathLike')
+        scratch_path = os.fspath(scratch_dir)
+        if not os.path.isdir(scratch_path):
+            raise ValueError('scratch_dir must name an existing local directory')
+        with self._cond:
+            if self._closed:
+                raise ValueError('batch is closed')
+            if len(self._jobs) >= self.MAX_JOBS:
+                raise ValueError('batch capacity of 64 jobs is exhausted')
+            if job_id in self._by_id:
+                raise ValueError(f'job_id {job_id!r} is already used in this batch')
+            job = CrosscheckJob(self, job_id, target, channels,
+                                primary_argv, witness_argv, verify_argv,
+                                scratch_path, rows, columns)
+            self._jobs.append(job)
+            self._by_id.add(job_id)
+            # Reserve the device immediately: a crosscheck owns it from
+            # submission until final teardown, so there is never a window in
+            # which a later same-target job can start early. The reservation
+            # itself consumes no PTY slot; same-target jobs still queue behind
+            # it in submission order and run once teardown releases the device.
+            self._devices[target] = job
+            self._cond.notify_all()
+        return job
+
     def _schedule(self):
         while True:
             starts = []
             with self._cond:
                 while not self._closed:
-                    # Walk submission order. A target that is busy (its head
-                    # already holds the device) is skipped wholesale, so a
-                    # blocked head never blocks another target's free slot,
-                    # while each free target contributes at most its head.
+                    # Walk submission order. Device exclusivity comes from
+                    # _devices (a plain job while it runs, a crosscheck for its
+                    # whole lifetime, including inter-stage gaps). Global PTY
+                    # capacity comes from _active_count, which counts exactly
+                    # the currently running stages, not the device reservations.
                     candidates = []
                     free_targets = set()
                     for job in self._jobs:
+                        if isinstance(job, CrosscheckJob):
+                            if not job._wants_slot:
+                                continue
+                            # Its own reservation guarantees nobody else holds
+                            # the device; only contend for a free PTY slot.
+                            candidates.append(job)
+                            continue
                         if job.state() != DiagnosticJob.QUEUED:
                             continue
-                        if job.target in self._active:
+                        # A crosscheck between stages still reserves the
+                        # device, so a later same-target job cannot pass it.
+                        if self._devices.get(job.target) is not None:
                             continue  # device held by an earlier job
                         if job.target not in free_targets:
                             free_targets.add(job.target)
@@ -887,25 +1470,42 @@ class DiagnosticBatch:
                     starts = candidates[:room]
                     self._active_count += len(starts)
                     for job in starts:
-                        self._active[job.target] = job
+                        if isinstance(job, CrosscheckJob):
+                            # Mark a PTY slot as in use; the device reservation
+                            # already belongs to the crosscheck. Clear the
+                            # request atomically here so another scheduler pass
+                            # cannot grant the same waiting crosscheck twice.
+                            self._active[job.target] = job
+                            job._wants_slot = False
+                            job._slot_granted = True
+                        else:
+                            self._active[job.target] = job
+                            self._devices[job.target] = job
                     break
                 if self._closed:
                     return
                 if not starts:
                     self._cond.wait(timeout=0.2)
                     continue
-            for job in starts:
+            crosschecks = [job for job in starts if isinstance(job, CrosscheckJob)]
+            plain = [job for job in starts if not isinstance(job, CrosscheckJob)]
+            for job in crosschecks:
+                with self._cond:
+                    self._cond.notify_all()
+            for job in plain:
                 try:
                     started = job._start()
                 except BaseException:
                     with self._cond:
                         self._active.pop(job.target, None)
+                        self._devices.pop(job.target, None)
                         self._active_count -= 1
                         self._cond.notify_all()
                     raise
                 if not started:
                     with self._cond:
                         self._active.pop(job.target, None)
+                        self._devices.pop(job.target, None)
                         self._active_count -= 1
                         self._cond.notify_all()
 
@@ -924,10 +1524,24 @@ class DiagnosticBatch:
                     if job._state == DiagnosticJob.QUEUED:
                         job._cancel_requested = True
                         job._cancel_accepted = True
-                        job._publish_locked('cancelled', None)
+                        if isinstance(job, CrosscheckJob):
+                            job._publish_result('cancelled', None, None,
+                                                None, None, None)
+                        else:
+                            job._publish_locked('cancelled', None)
                     else:
                         job._cancel_requested = True
                         job._cancel_accepted = True
+                if isinstance(job, CrosscheckJob):
+                    # Wake a driver waiting for its next slot, and terminate
+                    # whatever stage currently owns the device.
+                    with job._driver_cond:
+                        job._driver_cond.notify_all()
+                    phase = job._current_phase
+                    if phase is not None:
+                        phase.cancel()
+                    with self._cond:
+                        job._release_granted_slot()
             self._cond.notify_all()
         for job in pending:
             with job._cond:
