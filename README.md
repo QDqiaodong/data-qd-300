@@ -103,9 +103,60 @@ cancelled
 
 `batch.close()` (also used by the context manager) is idempotent: it rejects further submissions, cancels queued jobs without starting them, cancels and fully tears down every active job, and returns only after all of that completes. Handles returned before close still expose their final results afterwards.
 
+## Rotating one controlling terminal with JobControlTerminal
+
+One console window may have to serve several interactive diagnostics in turn. `JobControlTerminal(*, rows=24, columns=80)` owns a single pseudoterminal whose slave is a genuine controlling terminal. A private session leader forms the idle foreground process group while no job owns the console, so the console always has a real foreground group. Each started job runs in its own process group and takes the foreground while it owns the console. Stopping a job saves its complete termios and hands the console back to the idle group in the initial modes (`ICANON`, `ECHO`, `ISIG`, `VINTR` = Ctrl-C, `VSUSP` = Ctrl-Z), so the next program never inherits the previous one's terminal settings, and the paused program is restored exactly when resumed.
+
+`terminal.start(job_id, command, *, timeout=2)` starts a trusted local argv on an idle console and returns `{'pid', 'pgid'}`. It raises `ConsoleError(reason='busy')` when a job already owns the console (the command is not run), and `ValueError` for bad arguments, a reused `job_id`, or a ninth started job. Exactly events that fail to start may be retried under the same ID; a job that did start keeps its ID until the session closes. `terminal.write(data, *, timeout=2)` delivers 1–4096 bytes to the real PTY (`no_foreground` when idle, `input_timeout` with the delivered prefix in the exception's `written`); control bytes are interpreted by the kernel under the current mode. `terminal.read(*, timeout=2)` returns up to 4096 available bytes and raises `TimeoutError` when idle rather than reporting EOF.
+
+### The readiness protocol
+
+A diagnostic that has an initialisation phase that must not touch the terminal gets a private bidirectional descriptor named by the environment variable `DIAGNOSTIC_READY_FD`. It writes one byte `b'R'` when ready, waits for the session to write `b'G'`, then closes the descriptor and uses the terminal. `start` returns only after the job's process group is the kernel's real foreground group, the terminal is in its initial mode, and `b'G'` has been released — so the program can immediately `open('/dev/tty')` and query `tcgetpgrp`. Failures restore the idle foreground and initial modes, reclaim the candidate process, and leave any previously stopped job untouched:
+
+- `exec_failed` — the executable could not be started; `errno` keeps the system error (e.g. `ENOENT` for a missing interpreter).
+- `ready_failed` — the program ran but exited or wrote an invalid first byte before `b'R'`.
+- `ready_timeout` — no readiness arrived within `timeout` (0 means do not wait).
+
+### Stopping, waiting and resuming
+
+`terminal.wait(job_id, *, timeout=2)` waits for the job to stop or exit; a still-running job raises `TimeoutError`. It returns `{'state', 'signal', 'exit_code'}`: `'stopped'` carries the real stop signal and `exit_code=None`, `'exited'` carries `signal=None` and the real exit value (negative for a signal death). A stop is confirmed from the true kernel state; only then is the job's termios saved, the idle foreground restored, result published and `wait` returns. The same result can be read repeatedly. `terminal.resume(job_id)` continues a stopped job on an idle console, restoring that job's full termios and its group to the foreground before the process runs again; a busy console reports `busy`, an exited job `not_stopped`, and an unknown ID `ValueError`. `close()` is idempotent, kills and reaps running or stopped jobs, closes the whole terminal, and afterwards every public method reports `closed` for valid arguments.
+
+Minimal runnable example (`python3 -B demo_job_control.py`):
+
+```python
+import os, sys, termios
+from terminal_session import JobControlTerminal, ConsoleError
+
+A = (
+    "import os,termios\n"
+    "fd=int(os.environ['DIAGNOSTIC_READY_FD'])\n"
+    "os.write(fd,b'R'); assert os.read(fd,1)==b'G'; os.close(fd)\n"
+    "tty=os.open('/dev/tty',os.O_RDWR)\n"
+    "a=termios.tcgetattr(tty); a[3]&=~(termios.ECHO|termios.ICANON)\n"
+    "a[6][termios.VINTR]=b'\\x1d'; termios.tcsetattr(tty,termios.TCSANOW,a)\n"
+    "print(f'A fg={os.tcgetpgrp(tty)}',flush=True)\n"
+    "while True:\n"
+    "    b=os.read(tty,1)\n"
+    "    if b: print(f'A read={b.hex()}',flush=True)\n"
+)
+
+with JobControlTerminal() as term:
+    started = term.start('A', [sys.executable, '-B', '-c', A])
+    term.write(b'\x1a')                       # real Ctrl-Z pauses A
+    print(term.wait('A', timeout=2))          # stopped, signal=20, exit_code=None
+    print(os.tcgetpgrp(term._master) != started['pgid'])  # idle group in front
+    print(termios.tcgetattr(term._master)[6][termios.VINTR])  # b'\x03'
+    try:
+        term.write(b'x')                      # idle: refused, never queued
+    except ConsoleError as error:
+        print(error.reason)                   # no_foreground
+```
+
+The demo continues by starting `B` on the same console (it sees the initial mode and only the line sent to it, then exits `-SIGINT` on Ctrl-C), resuming `A` (same PID, its own saved `VINTR`, so Ctrl-C is ordinary input and only Ctrl-] ends it), and finally showing an `exec_failed` candidate that leaves the console undisturbed.
+
 ## Run locally
 
-Python 3.9+ with the standard library. `TerminalSession` and `TerminalRelay` work on a POSIX system providing `/dev/ptmx` or the platform equivalent; `DiagnosticBatch` is a Linux interface and additionally uses `/proc` to track each job's process group. The demos start included synthetic workers that check their terminals and report their actual viewport.
+Python 3.9+ with the standard library. `TerminalSession` and `TerminalRelay` work on a POSIX system providing `/dev/ptmx` or the platform equivalent; `DiagnosticBatch` and `JobControlTerminal` are Linux interfaces and additionally use `/proc`/a controlling-terminal session. The demos start included synthetic workers that check their terminals and report their actual viewport.
 
 ```sh
 python3 -m venv .venv
@@ -114,6 +165,7 @@ python3 -m venv .venv
 .venv/bin/python -B demo.py
 .venv/bin/python -B demo_relay.py
 .venv/bin/python -B demo_batch.py
+.venv/bin/python -B demo_job_control.py
 ```
 
 Expected `demo.py` output:
@@ -122,4 +174,4 @@ Expected `demo.py` output:
 ready=24x80 resized=40x100 final_output=drained exit=0 post_exit_input=rejected
 ```
 
-The batch acceptance tests drive real subprocesses (including a `SIGTERM`-ignoring helper that closes its PTY descriptors) and observe process lifetimes directly through `/proc`, rather than trusting the job state fields alone.
+The batch acceptance tests drive real subprocesses (including a `SIGTERM`-ignoring helper that closes its PTY descriptors) and observe process lifetimes directly through `/proc`, rather than trusting the job state fields alone. The `JobControlTerminal` acceptance tests (`test_job_control_terminal.py`) drive the readiness protocol over a real controlling `dev/ptmx`/`/dev/tty`, verify the kernel foreground group and termios through the master descriptor, send real Ctrl-Z/Ctrl-C/Ctrl-] bytes, and confirm reclaimed candidates and stopped jobs through `/proc`.

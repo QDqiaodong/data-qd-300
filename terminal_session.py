@@ -1,10 +1,12 @@
 """Attach a local interactive child to a POSIX pseudoterminal."""
 import errno
+import json
 import math
 import os
 import pty
 import select
 import signal
+import socket
 import struct
 import subprocess
 import termios
@@ -818,11 +820,13 @@ class DiagnosticBatch:
         if type(value) is not str or not 1 <= len(value) <= 64:
             raise ValueError(f'{name} must be a string of 1 to 64 characters')
 
-    def _validate_command(self, command):
-        if not isinstance(command, (list, tuple)) or not 1 <= len(command) <= self.MAX_ARGV:
+    @staticmethod
+    def _validate_command(command):
+        if not isinstance(command, (list, tuple)) or not 1 <= len(command) <= DiagnosticBatch.MAX_ARGV:
             raise ValueError('command must be an argv of 1 to 32 non-empty strings')
         for arg in command:
-            if type(arg) is not str or not arg or len(arg) > self.MAX_ARG_BYTES or '\x00' in arg:
+            if (type(arg) is not str or not arg
+                    or len(arg) > DiagnosticBatch.MAX_ARG_BYTES or '\x00' in arg):
                 raise ValueError(
                     'each argv item must be a non-empty string of at most '
                     '4096 characters without NUL')
@@ -832,7 +836,7 @@ class DiagnosticBatch:
         """Validate and enqueue a job; returns its handle immediately."""
         self._validate_label(job_id, 'job_id')
         self._validate_label(target, 'target')
-        argv = self._validate_command(command)
+        argv = DiagnosticBatch._validate_command(command)
         TerminalSession._size(rows, columns)  # raises ValueError for bad sizes
         with self._cond:
             if self._closed:
@@ -920,6 +924,825 @@ class DiagnosticBatch:
             if unfinished:
                 job.wait(timeout=30)
         self._scheduler.join(timeout=5)
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *exc):
+        self.close()
+
+
+def _console_timeout(timeout):
+    """Validate the 0..30 second timeout used by every console entry point."""
+    if type(timeout) not in (int, float) or not math.isfinite(timeout) or not 0 <= timeout <= 30:
+        raise ValueError('timeout must be a finite number of seconds between 0 and 30')
+    return timeout
+
+
+class ConsoleError(Exception):
+    """A terminal-console operation was refused or failed; `reason` says why.
+
+    One of 'closed', 'busy', 'no_foreground', 'exec_failed', 'ready_failed',
+    'ready_timeout' or 'input_timeout'. For 'input_timeout', `written` is the
+    prefix length of this call that already reached the PTY. For
+    'exec_failed', `errno` carries the system error code.
+    """
+
+    def __init__(self, reason, *, written=0, errno=None):
+        self.reason = reason
+        self.written = written
+        self.errno = errno
+        super().__init__(f'terminal console operation rejected: {reason}')
+
+
+def _result_from_status(status):
+    """Map a raw waitpid status to the public (state, signal, exit_code) view."""
+    if os.WIFSTOPPED(status):
+        return 'stopped', os.WSTOPSIG(status), None
+    if os.WIFEXITED(status):
+        return 'exited', None, os.WEXITSTATUS(status)
+    if os.WIFSIGNALED(status):
+        return 'exited', None, -os.WTERMSIG(status)
+    return 'exited', None, None
+
+
+def _reap_child(pid, timeout=0.0):
+    """Reap `pid` without blocking for long; True once gone or already reaped."""
+    deadline = time.monotonic() + timeout
+    while True:
+        try:
+            found, _ = os.waitpid(pid, os.WNOHANG)
+        except ChildProcessError:
+            return True
+        if found:
+            return True
+        if time.monotonic() >= deadline:
+            return False
+        time.sleep(0.005)
+
+
+def _send_message(sock, payload):
+    sock.sendall(json.dumps(payload, separators=(',', ':')).encode('ascii') + b'\n')
+
+
+def _relay_output(master, out_fd):
+    """Drain the PTY master into the caller's bounded pipe forever.
+
+    The bounded pipe applies backpressure when the caller falls behind, so
+    retention never grows without limit, while the kernel PTY buffer is still
+    drained promptly whenever the caller keeps up.
+    """
+    while True:
+        try:
+            ready, _, _ = select.select([master], [], [], 0.1)
+        except (OSError, ValueError):
+            return
+        if not ready:
+            continue
+        try:
+            data = os.read(master, 65536)
+        except BlockingIOError:
+            continue
+        except OSError:
+            return
+        if not data:
+            return
+        view = memoryview(data)
+        while view:
+            try:
+                count = os.write(out_fd, view)
+            except BlockingIOError:
+                select.select([], [out_fd], [], 0.05)
+                continue
+            except OSError:
+                return
+            view = view[count:]
+
+
+class _ConsoleLeader:
+    """Session leader forked by :class:`JobControlTerminal`; owns the PTY.
+
+    It establishes the controlling session, runs the idle foreground process
+    group, spawns each job into its own process group, enforces the b'R'/b'G'
+    readiness protocol, captures the real kernel stop state and restores the
+    idle foreground plus initial modes around every handoff. Only the lead
+    process runs here; it talks to the caller over a socketpair.
+    """
+
+    def __init__(self, master, slave, control, output_fd, rows, columns):
+        self._master = master
+        self._slave = slave
+        self._control = control
+        self._output_fd = output_fd
+        self._rows = rows
+        self._columns = columns
+        self._pid = os.getpid()
+        self._pgid = self._pid
+        self._jobs = {}                 # job_id -> root process-group id
+        self._done = set()              # successfully started ids, kept until close
+        self._foreground = None         # job_id holding the console, if any
+        self._saved = {}                # job_id -> full termios captured at stop
+        self._lock = threading.Lock()
+        self._initial = None
+        self._pending = b''
+        self._sig_r = self._sig_w = -1
+        self._exited = None             # (pid, status) seen during readiness
+        self._ready_eof = False         # readiness fd closed before b'R'
+
+    # -- startup --------------------------------------------------------
+
+    def run(self):
+        os.setsid()
+        ioctl(self._slave, termios.TIOCSCTTY, 0)
+        signal.signal(signal.SIGTTOU, signal.SIG_IGN)
+        signal.signal(signal.SIGTTIN, signal.SIG_IGN)
+        signal.signal(signal.SIGINT, signal.SIG_IGN)
+        signal.signal(signal.SIGQUIT, signal.SIG_IGN)
+        self._sig_r, self._sig_w = os.pipe()
+        os.set_blocking(self._sig_r, False)
+        os.set_blocking(self._sig_w, False)
+        for fd in (self._master, self._control.fileno(), self._output_fd,
+                   self._slave, self._sig_r, self._sig_w):
+            try:
+                os.set_inheritable(fd, False)
+            except OSError:
+                pass
+        self._initial = self._initial_attrs()
+        self._apply_initial()
+        signal.signal(signal.SIGCHLD, self._on_sigchld)
+        threading.Thread(target=_relay_output, args=(self._master, self._output_fd),
+                         name='JobControlTerminal.output', daemon=True).start()
+        self._send({'t': 'init'})
+        try:
+            while True:
+                try:
+                    ready, _, _ = select.select([self._control, self._sig_r], [], [], 0.2)
+                except InterruptedError:
+                    continue
+                except OSError:
+                    break
+                if self._sig_r in ready:
+                    self._drain_sigpipe()
+                    with self._lock:
+                        self._collect_children()
+                if self._control in ready:
+                    try:
+                        raw = self._control.recv(65536)
+                    except InterruptedError:
+                        continue
+                    except OSError:
+                        break
+                    if not raw:
+                        break
+                    self._pending += raw
+                    while b'\n' in self._pending:
+                        line, self._pending = self._pending.split(b'\n', 1)
+                        if line:
+                            try:
+                                self._dispatch(json.loads(line.decode('ascii')))
+                            except (ValueError, KeyError):
+                                pass
+        finally:
+            self._shutdown()
+
+    def _on_sigchld(self, signum, frame):
+        # Self-pipe only: a signal handler must not take locks or call waitpid,
+        # because it runs asynchronously in the main thread.
+        if self._sig_w >= 0:
+            try:
+                os.write(self._sig_w, b'x')
+            except OSError:
+                pass
+
+    def _drain_sigpipe(self):
+        while True:
+            try:
+                if not os.read(self._sig_r, 512):
+                    return
+            except BlockingIOError:
+                return
+            except OSError:
+                return
+
+    def _initial_attrs(self):
+        attrs = termios.tcgetattr(self._slave)
+        attrs[3] |= termios.ICANON | termios.ECHO | termios.ISIG
+        attrs[2] |= termios.CS8
+        attrs[6][termios.VINTR] = b'\x03'
+        attrs[6][termios.VSUSP] = b'\x1a'
+        return attrs
+
+    def _apply_initial(self):
+        termios.tcsetattr(self._slave, termios.TCSANOW, self._initial)
+        ioctl(self._slave, termios.TIOCSWINSZ,
+              struct.pack('HHHH', self._rows, self._columns, 0, 0))
+
+    def _idle(self):
+        """Reset initial modes, discard pending input, hand over the console."""
+        self._apply_initial()
+        # A stopped or exited job may have left unread bytes in the input
+        # queue; flushing the line discipline clears them so they can never
+        # reach a later job.
+        try:
+            ioctl(self._slave, termios.TCFLSH, termios.TCIFLUSH)
+        except OSError:
+            pass
+        try:
+            os.tcsetpgrp(self._slave, self._pgid)
+        except OSError:
+            pass
+        self._foreground = None
+
+    def _send(self, payload):
+        try:
+            _send_message(self._control, payload)
+        except OSError:
+            pass
+
+    # -- command handling ----------------------------------------------
+
+    def _dispatch(self, message):
+        kind = message['t']
+        if kind == 'spawn':
+            self._spawn(message)
+        elif kind == 'cont':
+            with self._lock:
+                self._signal_job_cont(message['id'])
+        elif kind == 'close':
+            self._shutdown()
+            os._exit(0)
+
+    def _spawn(self, message):
+        job_id = message['id']
+        argv = message['argv']
+        with self._lock:
+            if job_id in self._done or self._foreground is not None:
+                self._send({'t': 'spawn', 'id': job_id, 'error': 'refused'})
+                return
+            ready_other, ready_self = socket.socketpair()
+            try:
+                os.set_inheritable(ready_other.fileno(), True)
+                pid = self._posix_spawn(ready_other, argv)
+            except OSError as error:
+                ready_other.close()
+                ready_self.close()
+                self._send({'t': 'spawn', 'id': job_id,
+                            'error': 'exec_failed', 'errno': error.errno or errno.EINVAL})
+                return
+            ready_other.close()
+            self._jobs[job_id] = pid
+            reason = self._readiness(pid, ready_self, message['timeout'])
+            if reason is not None:
+                ready_self.close()
+                self._jobs.pop(job_id, None)
+                self._reclaim(pid)
+                self._send({'t': 'spawn', 'id': job_id, 'error': reason})
+                return
+            # Ready: the candidate is blocked reading b'G' in its own group.
+            # Hand it the console in initial mode, then release it.
+            try:
+                self._apply_initial()
+                os.tcsetpgrp(self._slave, pid)
+                ready_self.send(b'G')
+            except OSError:
+                ready_self.close()
+                self._jobs.pop(job_id, None)
+                self._reclaim(pid)
+                self._send({'t': 'spawn', 'id': job_id, 'error': 'ready_failed'})
+                return
+            ready_self.close()
+            self._done.add(job_id)
+            self._foreground = job_id
+            self._send({'t': 'spawn', 'id': job_id, 'pid': pid, 'pgid': pid})
+
+    def _posix_spawn(self, ready, argv):
+        slave = self._slave
+        ready_fd = ready.fileno()
+        target = 3 if slave != 3 else 4
+        actions = [
+            (os.POSIX_SPAWN_DUP2, slave, 0),
+            (os.POSIX_SPAWN_DUP2, slave, 1),
+            (os.POSIX_SPAWN_DUP2, slave, 2),
+            (os.POSIX_SPAWN_DUP2, ready_fd, target),
+        ]
+        if ready_fd != target:
+            actions.append((os.POSIX_SPAWN_CLOSE, ready_fd))
+        if slave > 2 and slave != target:
+            actions.append((os.POSIX_SPAWN_CLOSE, slave))
+        env = dict(os.environ)
+        env['DIAGNOSTIC_READY_FD'] = str(target)
+        defaults = [signal.SIGINT, signal.SIGQUIT, signal.SIGTTOU, signal.SIGTTIN,
+                    signal.SIGTERM, signal.SIGCHLD, signal.SIGCONT, signal.SIGPIPE]
+        return os.posix_spawn(
+            argv[0], list(argv), env,
+            file_actions=actions, setpgroup=0,
+            setsigdef=defaults, setsigmask=[])
+
+    def _readiness(self, pid, ready_sock, timeout):
+        """Run the b'R' handshake; None once released, else a failure reason."""
+        try:
+            ready_sock.setblocking(False)
+        except OSError:
+            pass
+        self._exited = None
+        self._ready_eof = False
+        deadline = time.monotonic() + timeout
+        if timeout > 0:
+            # A positive timeout always grants the spawn itself a short window,
+            # even when no readiness byte is expected; timeout=0 means no wait.
+            deadline += 0.2
+        first = self._first_byte(pid, ready_sock, deadline)
+        if first is None:
+            # Closing the readiness descriptor without b'R' (or dying first)
+            # is a failure, never a mere timeout, because no byte can follow.
+            if self._ready_eof or self._exited is not None:
+                return 'ready_failed'
+            if timeout <= 0:
+                return 'ready_failed'
+            return 'ready_timeout'
+        return None if first == b'R' else 'ready_failed'
+
+    def _first_byte(self, pid, sock, deadline):
+        """First readiness byte; None on timeout, early death or bare EOF."""
+        while True:
+            now = time.monotonic()
+            remaining = deadline - now
+            if remaining <= 0:
+                try:
+                    ready, _, _ = select.select([sock], [], [], 0)
+                except OSError:
+                    ready = []
+            else:
+                try:
+                    ready, _, _ = select.select([sock], [], [], min(remaining, 0.01))
+                except OSError:
+                    return None
+            if ready:
+                # Read before consulting waitpid: a program that wrote b'R' and
+                # then exited keeps those bytes readable after its fd closes.
+                try:
+                    data = sock.recv(1)
+                except BlockingIOError:
+                    data = None
+                if data == b'':
+                    self._ready_eof = True
+                    return None         # closed before reporting readiness
+                if data:
+                    return data
+            try:
+                found, status = os.waitpid(pid, os.WNOHANG)
+            except ChildProcessError:
+                self._exited = (pid, 0)
+                return None
+            if found:
+                self._exited = (pid, status)
+                return None
+            if remaining <= 0:
+                return None
+
+    def _reclaim(self, pid):
+        """SIGKILL and reap a failed candidate, then restore the idle group."""
+        try:
+            os.killpg(pid, signal.SIGKILL)
+        except ProcessLookupError:
+            pass
+        if not _reap_child(pid):
+            # A pending stop can defer death until SIGCONT lands.
+            try:
+                os.killpg(pid, signal.SIGCONT)
+            except ProcessLookupError:
+                pass
+            _reap_child(pid, timeout=2.0)
+        self._idle()
+
+    # -- job-control signals -------------------------------------------
+
+    def _collect_children(self):
+        # Called with self._lock held, from the main loop.
+        while True:
+            try:
+                found, status = os.waitpid(-1, os.WNOHANG | os.WUNTRACED)
+            except ChildProcessError:
+                return
+            if not found:
+                return
+            self._handle_status(found, status)
+
+    def _handle_status(self, pid, status):
+        job_id = next((name for name, group in self._jobs.items() if group == pid), None)
+        if os.WIFSTOPPED(status):
+            if job_id is None or self._foreground != job_id:
+                return
+            # Save the paused program's complete termios, then hand the console
+            # back to the idle group in its initial modes before reporting.
+            self._saved[job_id] = termios.tcgetattr(self._slave)
+            self._idle()
+            self._send({'t': 'status', 'id': job_id, 'state': 'stopped',
+                        'signal': os.WSTOPSIG(status), 'exit_code': None})
+            return
+        if os.WIFEXITED(status) or os.WIFSIGNALED(status):
+            state, signo, code = _result_from_status(status)
+            if job_id is not None:
+                if self._foreground == job_id:
+                    self._idle()
+                self._jobs.pop(job_id, None)
+                self._saved.pop(job_id, None)
+            self._send({'t': 'status', 'id': job_id, 'state': 'exited',
+                        'signal': signo, 'exit_code': code})
+
+    def _signal_job_cont(self, job_id):
+        pid = self._jobs.get(job_id)
+        if pid is None:
+            self._send({'t': 'refused', 'id': job_id})
+            return
+        saved = self._saved.get(job_id)
+        try:
+            if saved is not None:
+                termios.tcsetattr(self._slave, termios.TCSANOW, saved)
+            os.tcsetpgrp(self._slave, pid)
+            os.killpg(pid, signal.SIGCONT)
+        except OSError:
+            self._send({'t': 'refused', 'id': job_id})
+            return
+        self._saved.pop(job_id, None)
+        self._foreground = job_id
+        self._send({'t': 'resumed', 'id': job_id})
+
+    # -- teardown ------------------------------------------------------
+
+    def _shutdown(self):
+        with self._lock:
+            for group in list(self._jobs.values()):
+                try:
+                    os.killpg(group, signal.SIGKILL)
+                except ProcessLookupError:
+                    pass
+                try:
+                    os.killpg(group, signal.SIGCONT)
+                except ProcessLookupError:
+                    pass
+            deadline = time.monotonic() + 1.0
+            while True:
+                try:
+                    found, _ = os.waitpid(-1, os.WNOHANG)
+                except ChildProcessError:
+                    break
+                if not found:
+                    if time.monotonic() >= deadline:
+                        break
+                    time.sleep(0.01)
+            self._jobs.clear()
+            if self._output_fd >= 0:
+                try:
+                    os.close(self._output_fd)
+                except OSError:
+                    pass
+                self._output_fd = -1
+
+
+class _ConsoleJob:
+    """Caller-side record for one successful JobControlTerminal job."""
+
+    __slots__ = ('job_id', 'pid', 'pgid', 'state', 'signal', 'exit_code')
+
+    def __init__(self, job_id, pid):
+        self.job_id = job_id
+        self.pid = pid
+        self.pgid = pid
+        self.state = 'running'
+        self.signal = None
+        self.exit_code = None
+
+
+class JobControlTerminal:
+    """Rotate one real controlling terminal between trusted local diagnostics.
+
+    ``JobControlTerminal(*, rows=24, columns=80)`` owns a pseudoterminal whose
+    slave is a genuine controlling terminal. A private session leader forms
+    the idle foreground process group while no job owns the console. Each
+    started job runs in its own process group; stopping it saves its complete
+    termios and hands the console back to the idle group in the initial modes,
+    so a later job never inherits the previous program's terminal settings.
+
+    Diagnostics that need a startup phase that does not touch the terminal
+    receive a private bidirectional descriptor named by ``DIAGNOSTIC_READY_FD``.
+    They write ``b'R'`` once ready, then wait for ``b'G'``. Only after the job's
+    process group is the kernel's real foreground group and the terminal is in
+    the initial modes is ``b'G'`` sent, so the released program can immediately
+    open ``/dev/tty`` and query that foreground group.
+    """
+
+    MAX_JOBS = 8
+    MAX_DATA = 4096
+
+    def __init__(self, *, rows=24, columns=80):
+        TerminalSession._size(rows, columns)
+        self._closed = False
+        self._jobs = {}                 # job_id -> _ConsoleJob
+        self._done_ids = set()          # successfully started ids, kept until close
+        self._foreground = None         # job_id that owns the console, else None
+        self._rows = rows
+        self._columns = columns
+        self._buffer = b''
+        self._replies = {}              # job_id -> leader messages
+        self._spawn_replies = {}
+        self._init_seen = False
+        self._leader_dead = False
+
+        master, slave = pty.openpty()
+        out_r, out_w = os.pipe()
+        control_parent, control_child = socket.socketpair()
+        pid = os.fork()
+        if pid == 0:  # pragma: no cover - the forked session leader
+            try:
+                control_parent.close()
+                os.close(out_r)
+                leader = _ConsoleLeader(
+                    master, slave, control_child, out_w, rows, columns)
+                leader.run()
+            finally:
+                os._exit(0)
+        control_child.close()
+        os.close(out_w)
+        os.close(slave)
+        os.set_blocking(master, False)
+        os.set_blocking(out_r, False)
+        self._leader_pid = pid
+        self._master = master
+        self._out_fd = out_r
+        self._control = control_parent
+        deadline = time.monotonic() + 5.0
+        while not self._init_seen and not self._leader_dead:
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                break
+            self._read_control(min(remaining, 0.2))
+        if not self._init_seen:
+            self.close()
+            raise RuntimeError('the terminal session leader did not start')
+
+    # -- control channel -------------------------------------------------
+
+    def _read_control(self, timeout):
+        if self._leader_dead:
+            return
+        try:
+            ready, _, _ = select.select([self._control], [], [], timeout)
+        except OSError:
+            self._leader_dead = True
+            return
+        if not ready:
+            return
+        try:
+            raw = self._control.recv(65536)
+        except BlockingIOError:
+            return
+        except OSError:
+            self._leader_dead = True
+            return
+        if not raw:
+            self._leader_dead = True
+            return
+        self._buffer += raw
+        while b'\n' in self._buffer:
+            line, self._buffer = self._buffer.split(b'\n', 1)
+            if not line:
+                continue
+            try:
+                message = json.loads(line.decode('ascii'))
+            except ValueError:
+                continue
+            self._ingest(message)
+
+    def _ingest(self, message):
+        kind = message.get('t')
+        if kind == 'init':
+            self._init_seen = True
+            return
+        job_id = message.get('id')
+        if kind == 'status':
+            job = self._jobs.get(job_id)
+            if job is not None:
+                job.state = message['state']
+                job.signal = message['signal']
+                job.exit_code = message['exit_code']
+            # The leader hands the console back to the idle group on both a
+            # stop and an exit, so either report clears our foreground view.
+            if self._foreground == job_id:
+                self._foreground = None
+            return
+        if kind == 'spawn':
+            self._spawn_replies[job_id] = message
+            return
+        if kind == 'resumed':
+            job = self._jobs.get(job_id)
+            if job is not None:
+                job.state = 'running'
+                job.signal = None
+                job.exit_code = None
+                self._foreground = job_id
+            return
+        self._replies.setdefault(job_id, []).append(message)
+
+    def _pump(self, deadline, predicate):
+        while True:
+            if predicate():
+                return True
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                self._read_control(0)
+                return predicate()
+            self._read_control(min(remaining, 0.2))
+
+    def _send(self, payload):
+        _send_message(self._control, payload)
+
+    def _check_open(self):
+        if self._closed:
+            raise ConsoleError('closed')
+
+    def _refresh(self):
+        """Take already-pending leader reports without waiting.
+
+        Callers consult `_foreground` synchronously; folding in a queued
+        status first prevents a just-exited job from looking busy.
+        """
+        self._read_control(0)
+
+    # -- launching -------------------------------------------------------
+
+    def start(self, job_id, command, *, timeout=2):
+        """Start `command` on the idle console; returns ``{'pid', 'pgid'}``."""
+        _console_timeout(timeout)
+        DiagnosticBatch._validate_label(job_id, 'job_id')
+        argv = DiagnosticBatch._validate_command(command)
+        if self._closed:
+            raise ConsoleError('closed')
+        if job_id in self._done_ids:
+            raise ValueError(f'job_id {job_id!r} was already started in this session')
+        if len(self._done_ids) >= self.MAX_JOBS:
+            raise ValueError('terminal session already started its 8 jobs')
+        self._refresh()
+        if self._foreground is not None:
+            raise ConsoleError('busy')
+        # Clear stale replies for this retried ID: only a fresh answer counts.
+        self._spawn_replies.pop(job_id, None)
+        self._replies.pop(job_id, None)
+        try:
+            self._send({'t': 'spawn', 'id': job_id, 'argv': argv, 'timeout': timeout})
+        except OSError:
+            self._leader_dead = True
+            raise ConsoleError('closed') from None
+        wait = (timeout + 0.4) if timeout > 0 else 0.4
+        deadline = time.monotonic() + wait
+        if not self._pump(deadline, lambda: job_id in self._spawn_replies):
+            # The leader did not answer in time. If it is slow (not dead) the
+            # ID was never marked used, so the caller may retry it.
+            raise ConsoleError('ready_timeout')
+        reply = self._spawn_replies.pop(job_id)
+        error = reply.get('error')
+        if error == 'refused':
+            raise ConsoleError('busy')
+        if error == 'exec_failed':
+            raise ConsoleError('exec_failed', errno=reply.get('errno'))
+        if error in ('ready_failed', 'ready_timeout'):
+            raise ConsoleError(error)
+        if error is not None:
+            raise ConsoleError('ready_failed')
+        job = _ConsoleJob(job_id, reply['pid'])
+        self._jobs[job_id] = job
+        self._done_ids.add(job_id)
+        self._foreground = job_id
+        return {'pid': job.pid, 'pgid': job.pgid}
+
+    # -- terminal input and output --------------------------------------
+
+    def write(self, data, *, timeout=2):
+        """Deliver 1..4096 bytes to the shared PTY; returns bytes written."""
+        _console_timeout(timeout)
+        self._check_open()
+        try:
+            view = memoryview(data).cast('B')
+        except TypeError:
+            raise ValueError('data must be a bytes-like object') from None
+        if not 1 <= len(view) <= self.MAX_DATA:
+            raise ValueError('data must hold between 1 and 4096 bytes')
+        self._refresh()
+        if self._foreground is None:
+            raise ConsoleError('no_foreground')
+        deadline = time.monotonic() + timeout
+        written = 0
+        while written < len(view):
+            if self._closed:
+                raise ConsoleError('closed')
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                raise ConsoleError('input_timeout', written=written)
+            try:
+                select.select([], [self._master], [], remaining)
+            except (OSError, ValueError):
+                raise ConsoleError('input_timeout', written=written) from None
+            try:
+                written += os.write(self._master, view[written:])
+            except BlockingIOError:
+                continue
+            except OSError as error:
+                if error.errno == errno.EIO:
+                    raise ConsoleError('input_timeout', written=written) from None
+                raise
+        return written
+
+    def read(self, *, timeout=2):
+        """Return up to 4096 readable output bytes; idle timeout raises."""
+        _console_timeout(timeout)
+        self._check_open()
+        deadline = time.monotonic() + timeout
+        while True:
+            remaining = deadline - time.monotonic()
+            if remaining < 0:
+                remaining = 0
+            try:
+                ready, _, _ = select.select([self._out_fd], [], [], remaining)
+            except (OSError, ValueError):
+                raise TimeoutError('terminal output timed out') from None
+            if ready:
+                try:
+                    return os.read(self._out_fd, self.MAX_DATA)
+                except BlockingIOError:
+                    pass
+            if time.monotonic() >= deadline:
+                raise TimeoutError('terminal output timed out')
+
+    # -- stop, wait and resume ------------------------------------------
+
+    def wait(self, job_id, *, timeout=2):
+        """Wait for `job_id` to stop or exit and report its state."""
+        _console_timeout(timeout)
+        self._check_open()
+        job = self._jobs.get(job_id)
+        if job is None:
+            raise ValueError(f'unknown job_id {job_id!r}')
+        deadline = time.monotonic() + timeout
+        if not self._pump(deadline, lambda: job.state in ('stopped', 'exited')):
+            raise TimeoutError(f'job {job_id!r} is still running')
+        return {'state': job.state, 'signal': job.signal, 'exit_code': job.exit_code}
+
+    def resume(self, job_id):
+        """Continue a stopped job in the foreground with its saved termios."""
+        self._check_open()
+        job = self._jobs.get(job_id)
+        if job is None:
+            raise ValueError(f'unknown job_id {job_id!r}')
+        self._refresh()
+        if self._foreground is not None:
+            raise ConsoleError('busy')
+        if job.state != 'stopped':
+            raise ConsoleError('not_stopped')
+        self._replies.pop(job_id, None)
+        try:
+            self._send({'t': 'cont', 'id': job_id})
+        except OSError:
+            self._leader_dead = True
+            raise ConsoleError('closed') from None
+        def settled():
+            return (job.state == 'running'
+                    or any(m.get('t') == 'refused' for m in self._replies.get(job_id, ())))
+
+        deadline = time.monotonic() + 2.0
+        if not self._pump(deadline, settled) or job.state != 'running':
+            raise ConsoleError('not_stopped')
+
+    # -- teardown --------------------------------------------------------
+
+    def close(self):
+        """Kill and reap every job, close the device; idempotent."""
+        if self._closed:
+            return
+        self._closed = True
+        try:
+            self._send({'t': 'close'})
+        except OSError:
+            pass
+        if not _reap_child(self._leader_pid, timeout=3.0):
+            try:
+                os.kill(self._leader_pid, signal.SIGKILL)
+            except ProcessLookupError:
+                pass
+            for job in list(self._jobs.values()):
+                try:
+                    os.killpg(job.pgid, signal.SIGKILL)
+                except ProcessLookupError:
+                    pass
+            _reap_child(self._leader_pid, timeout=1.0)
+        for item in (self._control, self._master, self._out_fd):
+            try:
+                if isinstance(item, socket.socket):
+                    item.close()
+                else:
+                    os.close(item)
+            except OSError:
+                pass
+        self._control = self._master = self._out_fd = -1
 
     def __enter__(self):
         return self
