@@ -236,6 +236,107 @@ gateway closed; socket file removed: True
 
 The full acceptance scenario — a probe fixture parked on ready/release files, a write-and-disconnect legacy submit confirmed by its startup record, a non-zero probe ending in `probe_failed` with the candidate reaped and the active generation unchanged, a successful upgrade with a duplicate resend while the candidate is parked, a real 128 KiB PTY burst captured during the probe, post-switch `unknown_name`/`busy`/`id_conflict` checks, the legacy tail with exit 7 and exact `dropped_bytes`, and close cleanup — is in `test_terminal_gateway.py` with the `gateway_fixture.py` local fixtures.
 
+## Binary evidence snapshots (evidence_budget / DIAGNOSTIC_EVIDENCE_FD)
+
+Some diagnostics produce a device snapshot that the archiver must collect byte-for-byte, separately from the human-readable PTY tail. `DiagnosticGateway(..., evidence_budget=0)` adds a gateway-wide staging budget of `0..8 MiB`, billed by evidence **body** bytes. A `submit` frame may additionally carry an integer `evidence_limit` (`1..1 MiB`) reserving that many bytes for one snapshot:
+
+```json
+{"op": "submit", "request_id": "snap-1", "name": "device-snapshot", "evidence_limit": 65536}
+```
+
+Omitting `evidence_limit` runs the old request shape exactly (no evidence descriptor, no quota). The accepted identity of a request is `(request_id, name, evidence_limit)`: a resend with the same id/name but a different (or omitted) limit is `id_conflict`, and the same `(id, name, limit)` replays the original receipt and starts the diagnostic exactly once. For a new id the checks keep their old order — name (`unknown_name` in the current generation table) → record count (`capacity`) → global running slot (`busy`) — and only then the evidence quota. If `reserved_running_limits + retained_body_bytes + evidence_limit > evidence_budget` the reply is `{'ok': false, 'reason': 'evidence_capacity'}`: the command is never started and no id, slot or reservation is left behind. A start failure withdraws the reservation too. Concurrent admits are serialized, so the budget can never be over-committed; a duplicate of an in-flight id reserves once and waits for the same verdict.
+
+A request with `evidence_limit` receives one extra independent writable descriptor, numbered in the environment variable `DIAGNOSTIC_EVIDENCE_FD`; stdin, stdout and stderr stay on the same raw 24×80 PTY as before. The evidence stream is `8` unsigned big-endian body-length bytes followed by the raw body (empty body and arbitrary binary values allowed). A trusted diagnostic writes in order, at most 4096 bytes per `write`, continuing after short writes, never seeks/truncates and never hands the descriptor to another process; if a write hits a capacity error it may stop evidence writing and still finish its PTY output and exit. The gateway drains the evidence pipe on a dedicated bounded capture thread while the PTY monitor keeps draining the terminal; per running evidence job the gateway keeps only the 8-byte header, counters and 4096-byte I/O chunks in memory and streams the body prefix into a private bounded spool file, so an arbitrarily long evidence stream cannot grow gateway memory.
+
+Evidence is finalized only after the diagnostic exits and the job's PTY teardown completes; the first `status` reply that reports `finished` has already settled the verdict and quota. Settlement rules:
+
+- declared length **or** actual body length greater than `evidence_limit` → `overflow`;
+- fewer than 8 header bytes, declared length != actual length, or a capture failure → `invalid_evidence`;
+- otherwise the framing is valid: the body is published with its length and lowercase SHA-256.
+
+Neither failure ever publishes a half body; the whole reservation is refunded at settlement. A valid snapshot changes the charge from the reserved `evidence_limit` to the actual body length. The real exit code and the exact bounded PTY tail/`dropped_bytes` are still returned by `status` unchanged — evidence bytes and terminal bytes are independent captures.
+
+### Reading and confirming on the gateway object
+
+The archive side uses the in-process Python API (not the socket):
+
+```python
+reader = gateway.open_evidence(request_id)   # independent handle, from byte 0
+reader.size                                   # body length in bytes
+reader.sha256                                 # lowercase hex SHA-256 of the body
+chunk = reader.read(max_bytes=32768)         # 1..65536; b'' after the body ends
+receipt = reader.receipt()                    # 64-char HMAC credential, only after ALL body bytes were read
+reader.close()                                # or `with gateway.open_evidence(...) as reader:`
+```
+
+Every handle has its own position; different handles read the same immutable published body independently, and up to 8 handles may be open per evidence item. `reader.receipt()` raises `EvidenceError('incomplete')` until that handle has delivered the whole body; the same evidence yields the same credential on every complete read. After the archive has saved the bytes it calls `gateway.confirm_evidence(request_id, receipt)`: the first valid confirmation returns `True`, makes further `open_evidence` calls fail with `archived`, and re-presenting the same credential returns `False`; a mismatched credential raises `EvidenceError('invalid_receipt')`; confirming an unknown id raises `EvidenceError('unknown_request')`. A receipt from one request cannot confirm another (the credential binds `request_id` and body hash to a per-gateway random secret).
+
+Quota is released only when the evidence is **confirmed and its last read handle closes**; already-open handles keep reading the frozen body after confirmation. `open_evidence` raises `EvidenceError` with `reason` `unknown_request`, `not_requested` (the submit omitted `evidence_limit`), `pending` (still running/tearing down), `archived` (already confirmed), `reader_capacity` (8 handles open), or the terminal verdicts `overflow`/`invalid_evidence`. `confirm_evidence`/`open_evidence` on a closed gateway and `read()`/`receipt()` on a closed gateway or handle raise `EvidenceError('closed')`; `close()` is idempotent and tears down capture threads, descriptors and the spool directory. Request ids use the same 1–64-character label rule as the socket and invalid ids raise `ValueError`. Evidence and occupancy live in the supervisor `DiagnosticGateway` instance, so a control-process `replace` keeps every evidence item, handle state and quota charge; evidence is discarded when the gateway instance closes.
+
+**Reading halfway and recovering:** a reader that fails or is abandoned after a partial read simply `close()` it (a `with` block does this on exception). The snapshot stays published and its quota stays charged — an unconfirmed partial read never releases space. Open a fresh handle with `open_evidence(request_id)` and read from byte zero again; only a complete read yields a receipt, and only a matching `confirm_evidence` plus closing the final handle returns the bytes to the budget for the next diagnostic.
+
+Minimal runnable example (also in `demo_evidence.py`, which prints read lengths, SHA-256, pre/post-archive admission and the `overflow`/`invalid_evidence` exit codes and tails):
+
+```python
+import base64, hashlib, json, os, socket, sys, tempfile, time
+from terminal_gateway import DiagnosticGateway
+
+PY = sys.executable
+CHILD = (
+    "import os,struct,sys\n"
+    "fd=int(os.environ['DIAGNOSTIC_EVIDENCE_FD'])\n"
+    "body=bytes((i*7+3)%256 for i in range(4096))\n"
+    "os.write(fd,struct.pack('>Q',len(body)))\n"
+    "view=memoryview(body)\n"
+    "while view:\n"
+    "    n=os.write(fd,view[:4096]); view=view[n:]\n"
+    "print('snapshot tail marker',flush=True)\n"
+)
+
+def call(address, payload):
+    sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+    sock.settimeout(15)
+    sock.connect(address)
+    sock.sendall(json.dumps(payload).encode() + b'\n')
+    buf = b''
+    while b'\n' not in buf:
+        chunk = sock.recv(65536)
+        if not chunk:
+            break
+        buf += chunk
+    sock.close()
+    return json.loads(buf.split(b'\n', 1)[0])
+
+with DiagnosticGateway(tempfile.mkdtemp(prefix='ev-readme-'),
+                      {'snap': [PY, '-B', '-c', CHILD]},
+                      max_running=1, output_limit=4096,
+                      evidence_budget=1 << 20) as gw:
+    call(gw.address, {'op': 'submit', 'request_id': 'snap-1',
+                      'name': 'snap', 'evidence_limit': 4096})
+    while True:
+        status = call(gw.address, {'op': 'status', 'request_id': 'snap-1'})
+        if status.get('state') == 'finished':
+            print('exit', status['exit_code'],
+                  'tail', base64.b64decode(status['output_b64'])[-24:])
+            break
+        time.sleep(0.02)
+
+    reader = gw.open_evidence('snap-1')
+    data = b''
+    while True:
+        chunk = reader.read(32768)
+        if not chunk:
+            break
+        data += chunk
+    print('size', reader.size, 'read', len(data), 'sha256', reader.sha256,
+          'digest_ok', hashlib.sha256(data).hexdigest() == reader.sha256)
+    receipt = reader.receipt()          # available only after the full read
+    print('confirm', gw.confirm_evidence('snap-1', receipt))  # True
+    reader.close()                      # confirmed + last handle -> quota freed
+```
+
+The two mandated acceptance flows — the quota/archive/reader lifecycle with a 1 MiB binary body, a partial reader, the refused full-budget `B` that never starts, the legacy no-evidence run, reopen/full-hash/confirm with a concurrent opening reader, and same-id `B` retry verified from the start log; and the exactly-at-limit / one-byte-over / declared-vs-actual fixtures with their exit codes and tails — are in `test_evidence_gateway.py` driven by `evidence_fixture.py`.
+
 ## Run locally
 
 Python 3.9+ with the standard library. `TerminalSession` and `TerminalRelay` work on a POSIX system providing `/dev/ptmx` or the platform equivalent; `DiagnosticBatch` and `JobControlTerminal` are Linux interfaces and additionally use `/proc`/a controlling-terminal session. The demos start included synthetic workers that check their terminals and report their actual viewport.
@@ -249,12 +350,14 @@ python3 -m venv .venv
 .venv/bin/python -B demo_batch.py
 .venv/bin/python -B demo_job_control.py
 .venv/bin/python -B demo_gateway.py
+.venv/bin/python -B demo_evidence.py
 ```
 
 The gateway suite can also be run on its own:
 
 ```sh
 python3 -B -m unittest test_terminal_gateway -v
+python3 -B -m unittest test_evidence_gateway -v
 ```
 
 Expected `demo.py` output:

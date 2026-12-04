@@ -17,8 +17,13 @@ switch.  On failure the old generation and address are untouched and the
 candidate/probe are reclaimed before ``GatewayUpdateError`` is raised.
 """
 import base64
+import errno
+import hashlib
+import hmac
 import json
 import os
+import select
+import shutil
 import signal
 import socket
 import struct
@@ -26,6 +31,7 @@ import subprocess
 import sys
 import threading
 import time
+import uuid
 from collections.abc import Mapping
 
 from terminal_session import DiagnosticBatch, DiagnosticJob, _batch_timeout
@@ -39,6 +45,32 @@ MAX_FRAME_BYTES = 4096
 CLIENT_READ_TIMEOUT = 15.0
 RPC_TIMEOUT = 30.0
 LIFECYCLE_TIMEOUT = 10.0
+
+# Evidence snapshot framing and staging limits (see the module task contract).
+EVIDENCE_FD_ENV = 'DIAGNOSTIC_EVIDENCE_FD'
+EVIDENCE_HEADER_BYTES = 8
+EVIDENCE_LIMIT_MIN = 1
+EVIDENCE_LIMIT_MAX = 1 << 20          # one per-submit evidence_limit, 1 MiB
+EVIDENCE_BUDGET_MAX = 8 << 20          # gateway-wide evidence_budget, 8 MiB
+EVIDENCE_READ_MAX = 65536              # reader.read upper bound
+EVIDENCE_READ_DEFAULT = 32768
+EVIDENCE_MAX_READERS = 8              # concurrent handles per evidence item
+EVIDENCE_CHUNK = 4096                 # bounded capture/read workspace
+EVIDENCE_SPOOL_DIRNAME = 'evidence-spool'
+EVIDENCE_SETTLE_WAIT = 10.0
+
+
+class EvidenceError(Exception):
+    """An evidence operation was refused or an evidence verdict is failure.
+
+    ``reason`` is one of ``unknown_request``, ``not_requested``, ``pending``,
+    ``archived``, ``reader_capacity``, ``overflow``, ``invalid_evidence``,
+    ``incomplete``, ``invalid_receipt`` or ``closed``.
+    """
+
+    def __init__(self, reason):
+        self.reason = reason
+        super().__init__(f'evidence operation rejected: {reason}')
 
 
 class GatewayUpdateError(Exception):
@@ -204,26 +236,32 @@ class _SlotManager:
 class _Record:
     """One accepted request, retained for the whole gateway lifecycle."""
 
-    __slots__ = ('request_id', 'name', 'generation', 'pid', 'job')
+    __slots__ = ('request_id', 'name', 'evidence_limit', 'generation',
+                 'pid', 'job', 'evidence')
 
-    def __init__(self, request_id, name, generation, job, pid):
+    def __init__(self, request_id, name, evidence_limit, generation, job, pid,
+                 evidence=None):
         self.request_id = request_id
         self.name = name
+        self.evidence_limit = evidence_limit
         self.generation = generation
         self.pid = pid
         self.job = job
+        self.evidence = evidence
 
 
 class _Admission:
     """In-flight claim for a request id so concurrent identical submits
     produce exactly one diagnostic and every waiter gets the same verdict."""
 
-    __slots__ = ('name', 'event', 'response')
+    __slots__ = ('name', 'evidence_limit', 'event', 'response', 'track')
 
-    def __init__(self, name):
+    def __init__(self, name, evidence_limit=None):
         self.name = name
+        self.evidence_limit = evidence_limit
         self.event = threading.Event()
         self.response = None
+        self.track = None
 
     def settle(self, response):
         self.response = response
@@ -294,18 +332,31 @@ def _read_request_frame(conn):
             return b'__too_long__'
 
 
+def _valid_evidence_limit(value):
+    # ``type(x) is int`` rejects bools (``True`` is not a valid limit).
+    return type(value) is int and EVIDENCE_LIMIT_MIN <= value <= EVIDENCE_LIMIT_MAX
+
+
 def _parse_request(obj):
-    """Strictly validate the two accepted request shapes; return a tuple."""
+    """Strictly validate the accepted request shapes; return a tuple."""
     if type(obj) is not dict:
         return None
     op = obj.get('op')
     if op == 'submit':
-        if set(obj.keys()) != {'op', 'request_id', 'name'}:
-            return None
         request_id, name = obj.get('request_id'), obj.get('name')
         if not _valid_label(request_id) or not _valid_label(name):
             return None
-        return ('submit', request_id, name)
+        if 'evidence_limit' in obj:
+            if set(obj.keys()) != {'op', 'request_id', 'name', 'evidence_limit'}:
+                return None
+            evidence_limit = obj.get('evidence_limit')
+            if not _valid_evidence_limit(evidence_limit):
+                return None
+        else:
+            if set(obj.keys()) != {'op', 'request_id', 'name'}:
+                return None
+            evidence_limit = None
+        return ('submit', request_id, name, evidence_limit)
     if op == 'status':
         if set(obj.keys()) != {'op', 'request_id'}:
             return None
@@ -462,10 +513,11 @@ def _dispatch_request(request, state):
     kind = request[0]
     if kind == 'status':
         return channel.call('status', request_id=request[1], timeout=RPC_TIMEOUT)
-    _rid, request_id, name = request
+    _rid, request_id, name, evidence_limit = request
     looked = channel.call('lookup', request_id=request_id, timeout=RPC_TIMEOUT)
     if looked.get('exists'):
-        if looked.get('name') == name:
+        if (looked.get('name') == name
+                and looked.get('evidence_limit') == evidence_limit):
             return {'ok': True, 'generation': looked['generation'],
                     'pid': looked['pid']}
         return {'ok': False, 'reason': 'id_conflict'}
@@ -473,7 +525,9 @@ def _dispatch_request(request, state):
     if name not in state['commands']:
         return {'ok': False, 'reason': 'unknown_name'}
     return channel.call('admit', request_id=request_id, name=name,
-                        generation=state['generation'], timeout=RPC_TIMEOUT)
+                        generation=state['generation'],
+                        evidence_limit=evidence_limit,
+                        timeout=RPC_TIMEOUT)
 
 
 def _child_shutdown(state):
@@ -541,6 +595,265 @@ def _control_main(mgmt_fd):
 
 
 # ---------------------------------------------------------------------------
+# Evidence snapshots: bounded streaming capture, quota accounting, readers
+# ---------------------------------------------------------------------------
+
+def _write_all_fd(fd, data):
+    """Write every byte of ``data`` to a regular/pipe fd, tolerating short writes."""
+    view = memoryview(data)
+    while view:
+        try:
+            count = os.write(fd, view)
+        except BlockingIOError:
+            select.select([], [fd], [], 0.05)
+            continue
+        if count <= 0:
+            raise OSError('short evidence write')
+        view = view[count:]
+
+
+class _EvidenceTrack:
+    """All state for one evidence-requested diagnostic.
+
+    While the diagnostic runs the capture thread keeps only the 8-byte
+    length header, counters and 4096-byte read workspaces in gateway memory;
+    the streamed body prefix is spooled to a private file bounded by the
+    reserved ``limit``.  At settlement a well-formed body is loaded once into
+    the quota-counted ``body`` bytes and the spool is removed; failed
+    evidence keeps only its verdict and refunds the whole reservation.
+    """
+
+    def __init__(self, request_id, limit):
+        self.request_id = request_id
+        self.limit = limit
+        self.stop = threading.Event()
+        self.done = threading.Event()
+        self.thread = None
+
+        # Pipe + private spool (opened by open_staging).
+        self.read_fd = -1
+        self.write_fd = -1
+        self.spool_fd = -1
+        self.spool_path = None
+
+        # Streaming parser state (only the capture thread mutates these).
+        self.header = bytearray()
+        self.header_complete = False
+        self.declared = None
+        self.body_count = 0
+        self.spool_written = 0
+        self.overflow = False
+        self.capture_error = None
+
+        # Settlement / published state (guarded by the gateway state lock).
+        self.settled = False
+        self.status = 'pending'      # 'ok' or 'failed' after settlement
+        self.reason = None           # 'overflow' or 'invalid_evidence'
+        self.body = None             # immutable bytes for valid evidence
+        self.sha256 = None
+        self.receipt = None
+        self.confirmed = False
+        self.released = False
+        self.handles = set()
+
+    def open_staging(self, spool_dir):
+        """Create the evidence pipe and a private bounded spool file."""
+        read_fd, write_fd = os.pipe()
+        spool_fd = -1
+        spool_path = None
+        try:
+            os.set_blocking(read_fd, False)
+            try:
+                os.set_inheritable(write_fd, True)
+            except OSError:
+                pass
+            os.makedirs(spool_dir, exist_ok=True)
+            spool_path = os.path.join(
+                spool_dir, f'ev-{os.getpid()}-{uuid.uuid4().hex}.spool')
+            spool_fd = os.open(spool_path, os.O_RDWR | os.O_CREAT | os.O_EXCL,
+                               0o600)
+        except BaseException:
+            for fd in (read_fd, write_fd, spool_fd):
+                if fd >= 0:
+                    try:
+                        os.close(fd)
+                    except OSError:
+                        pass
+            if spool_path is not None:
+                try:
+                    os.unlink(spool_path)
+                except OSError:
+                    pass
+            raise
+        self.read_fd = read_fd
+        self.write_fd = write_fd
+        self.spool_fd = spool_fd
+        self.spool_path = spool_path
+
+    def start_capture(self):
+        self.thread = threading.Thread(
+            target=_evidence_capture_main, args=(self,),
+            name=f'DiagnosticGateway.evidence.{self.request_id}', daemon=True)
+        self.thread.start()
+
+    def request_stop(self):
+        self.stop.set()
+
+    def join_capture(self, timeout=2.0):
+        thread = self.thread
+        if thread is not None and thread.is_alive():
+            thread.join(timeout)
+
+    def discard_spool(self):
+        path = self.spool_path
+        if path:
+            try:
+                os.unlink(path)
+            except OSError:
+                pass
+        self.spool_path = None
+
+
+def _evidence_capture_main(track):
+    """Drain the evidence pipe into the header parser and bounded spool.
+
+    The gateway always keeps draining so a slow/long diagnostic never blocks
+    on the pipe for lack of a reader.  Body bytes beyond the reserved limit
+    are counted for the overflow verdict but no longer spooled, so staging
+    per running job stays bounded by the 8-byte header plus the limit-sized
+    prefix and 4096-byte I/O chunks.
+    """
+    fd = track.read_fd
+    spool_fd = track.spool_fd
+    try:
+        while not track.stop.is_set():
+            try:
+                ready, _, _ = select.select([fd], [], [], 0.1)
+            except OSError:
+                track.capture_error = 'select_failed'
+                break
+            if not ready:
+                continue
+            try:
+                chunk = os.read(fd, EVIDENCE_CHUNK)
+            except BlockingIOError:
+                continue
+            except OSError as error:
+                if error.errno == errno.EIO:
+                    break
+                track.capture_error = f'read_failed:{error.errno}'
+                break
+            if not chunk:
+                break  # EOF: the diagnostic closed its evidence descriptor
+            _feed_evidence_chunk(track, chunk)
+    except Exception as exc:  # noqa: BLE001 - capture must never kill the gw
+        track.capture_error = f'capture_failed:{type(exc).__name__}'
+    finally:
+        # Every byte handed to os.write is in the spool before done is set.
+        if spool_fd >= 0:
+            try:
+                os.close(spool_fd)
+            except OSError:
+                pass
+            track.spool_fd = -1
+        if fd >= 0:
+            try:
+                os.close(fd)
+            except OSError:
+                pass
+            track.read_fd = -1
+        track.done.set()
+
+
+def _feed_evidence_chunk(track, chunk):
+    """Feed one raw pipe chunk through the 8-byte header / body parser."""
+    if not track.header_complete:
+        need = EVIDENCE_HEADER_BYTES - len(track.header)
+        track.header.extend(chunk[:need])
+        chunk = chunk[need:]
+        if len(track.header) >= EVIDENCE_HEADER_BYTES:
+            track.header_complete = True
+            track.declared = struct.unpack('>Q', bytes(track.header))[0]
+            if track.declared > track.limit:
+                track.overflow = True
+    if not chunk:
+        return
+    track.body_count += len(chunk)
+    if track.body_count > track.limit:
+        track.overflow = True
+    # Spool only the first ``limit`` body bytes; overflow evidence is
+    # discarded after detection and never published.
+    if track.spool_written < track.limit:
+        take = chunk[:track.limit - track.spool_written]
+        if take:
+            _write_all_fd(track.spool_fd, take)
+            track.spool_written += len(take)
+
+
+class EvidenceReader:
+    """An independent, positionally independent read handle on one evidence.
+
+    Use as a context manager or call :meth:`close`.  Every handle starts at
+    byte zero; reads are sequential within one handle and different handles
+    read the same immutable published body independently.
+    """
+
+    def __init__(self, gateway, track):
+        self._gateway = gateway
+        self._track = track
+        # The published body is immutable and outlives track bookkeeping.
+        self._body = track.body if track.body is not None else b''
+        self.size = len(self._body)
+        self.sha256 = track.sha256
+        self._pos = 0
+        self._delivered = 0
+        self._closed = False
+        self._lock = threading.Lock()
+
+    def read(self, max_bytes=EVIDENCE_READ_DEFAULT):
+        """Return at most ``max_bytes`` next body bytes; ``b''`` at EOF."""
+        if type(max_bytes) is not int or not EVIDENCE_LIMIT_MIN <= max_bytes <= EVIDENCE_READ_MAX:
+            raise ValueError(
+                f'max_bytes must be an integer between {EVIDENCE_LIMIT_MIN} '
+                f'and {EVIDENCE_READ_MAX}')
+        with self._lock:
+            if self._closed or self._gateway._closed:
+                raise EvidenceError('closed')
+            if self._pos >= len(self._body):
+                return b''
+            count = min(max_bytes, len(self._body) - self._pos)
+            data = self._body[self._pos:self._pos + count]
+            self._pos += count
+            self._delivered += count
+            return data
+
+    def receipt(self):
+        """The confirmation credential, available only after a full read."""
+        with self._lock:
+            if self._closed or self._gateway._closed:
+                raise EvidenceError('closed')
+            if self._delivered < self.size:
+                raise EvidenceError('incomplete')
+            return self._track.receipt
+
+    def close(self):
+        """End this read lease; idempotent. The evidence stays until the
+        gateway is told it is archived and every handle is closed."""
+        with self._lock:
+            if self._closed:
+                return
+            self._closed = True
+        self._gateway._reader_closed(self)
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, exc_type, exc, tb):
+        self.close()
+        return False
+
+
+# ---------------------------------------------------------------------------
 # Supervisor side: DiagnosticGateway
 # ---------------------------------------------------------------------------
 
@@ -558,13 +871,25 @@ class DiagnosticGateway:
         1..8 global concurrent diagnostics, shared by all generations.
     output_limit:
         1..65536 retained PTY tail bytes per diagnostic.
+    evidence_budget:
+        0..8 MiB total staging bytes billable to evidence bodies.  A submit
+        may additionally carry ``evidence_limit`` (1..1 MiB) reserving that
+        many bytes for one snapshot; ``0`` (default) admits no evidence
+        request.  Reservations are settled to the real body length once the
+        diagnostic and its PTY teardown finish, and the bytes are released
+        only after confirmation and the last reader handle close.
     """
 
-    def __init__(self, directory, commands, *, max_running=2, output_limit=4096):
+    def __init__(self, directory, commands, *, max_running=2, output_limit=4096,
+                 evidence_budget=0):
         if type(max_running) is not int or not 1 <= max_running <= 8:
             raise ValueError('max_running must be an integer between 1 and 8')
         if type(output_limit) is not int or not 1 <= output_limit <= 65536:
             raise ValueError('output_limit must be an integer between 1 and 65536')
+        if (type(evidence_budget) is not int
+                or not 0 <= evidence_budget <= EVIDENCE_BUDGET_MAX):
+            raise ValueError(
+                'evidence_budget must be an integer between 0 and 8 MiB')
         if isinstance(directory, os.PathLike):
             directory = os.fspath(directory)
         if type(directory) is not str or not os.path.isdir(directory):
@@ -575,6 +900,13 @@ class DiagnosticGateway:
         self.address = os.path.join(directory, GATEWAY_SOCKET_NAME)
         self._max_running = max_running
         self._output_limit = output_limit
+        self._evidence_budget = evidence_budget
+        self._evidence_spool_dir = os.path.join(directory, EVIDENCE_SPOOL_DIRNAME)
+        # Per-instance credential secret: receipts are deterministic per
+        # (request, body) but unforgeable and useless on another instance.
+        self._evidence_secret = os.urandom(32)
+        self._ev_reserved = 0      # limits reserved by running evidence jobs
+        self._ev_used = 0          # actual bytes of retained published bodies
 
         self._state_lock = threading.RLock()
         self._closed = False
@@ -682,7 +1014,7 @@ class DiagnosticGateway:
 
     def close(self):
         """Idempotent: kill/reap diagnostics, probes and control processes and
-        remove the socket file."""
+        remove the socket file and every evidence staging descriptor/file."""
         with self._state_lock:
             if self._closed:
                 return
@@ -690,6 +1022,13 @@ class DiagnosticGateway:
             records = list(self._records.values())
             channel = self._channel
             popen = self._popen
+            tracks = [record.evidence for record in records
+                      if record.evidence is not None]
+
+        # Stop evidence capture promptly; the diagnostic teardown below also
+        # closes every inherited evidence write end, giving the pipes EOF.
+        for track in tracks:
+            track.request_stop()
 
         # Tear down every diagnostic through its proven group-aware job.
         for record in records:
@@ -715,6 +1054,15 @@ class DiagnosticGateway:
                         pass
             except Exception:  # noqa: BLE001
                 pass
+
+        # Reap the bounded capture threads and drop all spool files/dir.
+        for track in tracks:
+            track.join_capture(timeout=2.0)
+            track.discard_spool()
+        try:
+            shutil.rmtree(self._evidence_spool_dir, ignore_errors=True)
+        except Exception:  # noqa: BLE001 - close must still remove the socket
+            pass
 
         if channel is not None:
             try:
@@ -862,6 +1210,7 @@ class DiagnosticGateway:
             if record is None:
                 return {'exists': False}
             return {'exists': True, 'name': record.name,
+                    'evidence_limit': record.evidence_limit,
                     'generation': record.generation, 'pid': record.pid}
 
     def _rpc_status(self, message):
@@ -875,6 +1224,13 @@ class DiagnosticGateway:
             return {'ok': True, 'generation': record.generation,
                     'pid': record.pid, 'state': 'running'}
         result = job.wait(timeout=0)
+        # The first finished status must already expose the evidence verdict
+        # and settle the quota: finalize the capture after PTY teardown.
+        if record.evidence is not None:
+            try:
+                self._ensure_evidence_settled(record)
+            except Exception:  # noqa: BLE001 - status/terminal result stays valid
+                pass
         return {
             'ok': True,
             'generation': record.generation,
@@ -885,15 +1241,173 @@ class DiagnosticGateway:
             'dropped_bytes': result['dropped_bytes'],
         }
 
+    # -- evidence public API (in-process archive side) -------------------
+
+    @staticmethod
+    def _validate_request_id(request_id):
+        if not _valid_label(request_id):
+            raise ValueError('request_id must be a string of 1 to 64 characters')
+
+    def _make_evidence_receipt(self, request_id, sha_hex):
+        message = f'{request_id}\x1f{sha_hex}'.encode('utf-8')
+        return hmac.new(self._evidence_secret, message,
+                        hashlib.sha256).hexdigest()
+
+    def _ensure_evidence_settled(self, record):
+        """Finalize one evidence track after its job's PTY teardown.
+
+        Idempotent and safe to call from concurrent status/open paths.
+        """
+        track = record.evidence
+        if track is None or track.settled:
+            return
+        if record.job.state() != DiagnosticJob.FINISHED:
+            return
+        # The capture thread finishes at pipe EOF (child exit / fd close).
+        track.done.wait(timeout=EVIDENCE_SETTLE_WAIT)
+        if track.settled:
+            return
+
+        body = None
+        sha_hex = None
+        reason = None
+        cap = track.limit
+        overflow = (bool(track.overflow)
+                     or (track.declared is not None and track.declared > cap)
+                     or track.body_count > cap)
+        if track.capture_error is not None and not overflow:
+            reason = 'invalid_evidence'
+        elif overflow:
+            reason = 'overflow'
+        elif (not track.header_complete
+              or track.declared != track.body_count):
+            reason = 'invalid_evidence'
+        else:
+            try:
+                with open(track.spool_path, 'rb') as handle:
+                    body = handle.read()
+                if len(body) != track.body_count:
+                    reason = 'invalid_evidence'
+                else:
+                    sha_hex = hashlib.sha256(body).hexdigest()
+            except OSError:
+                reason = 'invalid_evidence'
+
+        with self._state_lock:
+            if track.settled:
+                return
+            # Convert the admission reservation into the settled charge.
+            self._ev_reserved -= track.limit
+            track.settled = True
+            if reason is None:
+                track.status = 'ok'
+                track.body = body
+                track.sha256 = sha_hex
+                track.receipt = self._make_evidence_receipt(
+                    record.request_id, sha_hex)
+                self._ev_used += len(body)
+            else:
+                # Failed evidence refunds the whole reservation and never
+                # publishes a half body.
+                track.status = 'failed'
+                track.reason = reason
+            track.discard_spool()
+
+    def _maybe_release_evidence_locked(self, track):
+        """Release the body charge once archived and no handle remains."""
+        if track.confirmed and not track.released and not track.handles:
+            track.released = True
+            if track.status == 'ok' and track.body is not None:
+                self._ev_used -= len(track.body)
+            track.body = None
+
+    def _reader_closed(self, reader):
+        with self._state_lock:
+            track = reader._track
+            track.handles.discard(reader)
+            if not self._closed:
+                self._maybe_release_evidence_locked(track)
+
+    def open_evidence(self, request_id):
+        """Open an independent sequential read handle on a settled snapshot.
+
+        Raises :class:`EvidenceError` with ``reason`` describing every
+        refusal (unknown/not-requested/pending/archived/reader_capacity or
+        the terminal ``overflow``/``invalid_evidence`` verdict).
+        """
+        self._validate_request_id(request_id)
+        with self._state_lock:
+            if self._closed:
+                raise EvidenceError('closed')
+            record = self._records.get(request_id)
+            if record is None:
+                raise EvidenceError('unknown_request')
+            track = record.evidence
+            if track is None:
+                raise EvidenceError('not_requested')
+
+        self._ensure_evidence_settled(record)
+
+        with self._state_lock:
+            if self._closed:
+                raise EvidenceError('closed')
+            if not track.settled:
+                raise EvidenceError('pending')
+            if track.status == 'failed':
+                raise EvidenceError(track.reason)
+            if track.confirmed:
+                raise EvidenceError('archived')
+            if len(track.handles) >= EVIDENCE_MAX_READERS:
+                raise EvidenceError('reader_capacity')
+            reader = EvidenceReader(self, track)
+            track.handles.add(reader)
+            return reader
+
+    def confirm_evidence(self, request_id, receipt):
+        """Confirm archiving with a receipt from a complete read.
+
+        First valid confirmation returns ``True`` and blocks new opens;
+        re-presenting the same credential returns ``False``.  A mismatch
+        raises :class:`EvidenceError('invalid_receipt')`.
+        """
+        self._validate_request_id(request_id)
+        if not isinstance(receipt, str) or not (1 <= len(receipt) <= 128):
+            raise EvidenceError('invalid_receipt')
+        with self._state_lock:
+            if self._closed:
+                raise EvidenceError('closed')
+            record = self._records.get(request_id)
+            if record is None:
+                raise EvidenceError('unknown_request')
+            track = record.evidence
+            if track is None or not track.settled or track.status != 'ok':
+                raise EvidenceError('invalid_receipt')
+            expected = track.receipt
+            if track.confirmed:
+                if hmac.compare_digest(receipt, expected):
+                    return False
+                raise EvidenceError('invalid_receipt')
+            if not hmac.compare_digest(receipt, expected):
+                raise EvidenceError('invalid_receipt')
+            track.confirmed = True
+            self._maybe_release_evidence_locked(track)
+            return True
+
     def _rpc_admit(self, message):
         request_id = message['request_id']
         name = message['name']
         generation = message['generation']
+        evidence_limit = message.get('evidence_limit')
+        track = None
+
+        if evidence_limit is not None and not _valid_evidence_limit(evidence_limit):
+            return {'ok': False, 'reason': 'invalid_request'}
 
         with self._state_lock:
             record = self._records.get(request_id)
             if record is not None:
-                if record.name == name:
+                if (record.name == name
+                        and record.evidence_limit == evidence_limit):
                     return {'ok': True, 'generation': record.generation,
                             'pid': record.pid}
                 return {'ok': False, 'reason': 'id_conflict'}
@@ -901,7 +1415,8 @@ class DiagnosticGateway:
             admission = self._pending.get(request_id)
             if admission is not None:
                 # A concurrent submit with the same id is already starting.
-                if admission.name != name:
+                if (admission.name != name
+                        or admission.evidence_limit != evidence_limit):
                     return {'ok': False, 'reason': 'id_conflict'}
                 waiter = admission
                 created = False
@@ -914,10 +1429,36 @@ class DiagnosticGateway:
                     argv = self._commands.get(name)
                     if argv is None or generation != self._generation:
                         return {'ok': False, 'reason': 'unknown_name'}
+                    if evidence_limit is not None:
+                        # Evidence quota is checked after name/record/slot
+                        # checks and before the command is started.  The
+                        # decision is serialized by the state lock, so
+                        # concurrent submits cannot over-commit the budget.
+                        if (self._ev_reserved + self._ev_used
+                                + evidence_limit > self._evidence_budget):
+                            return {'ok': False,
+                                    'reason': 'evidence_capacity'}
+                        self._ev_reserved += evidence_limit
+                        track = _EvidenceTrack(request_id, evidence_limit)
+                        try:
+                            track.open_staging(self._evidence_spool_dir)
+                        except OSError:
+                            self._ev_reserved -= evidence_limit
+                            track.request_stop()
+                            track.discard_spool()
+                            return {'ok': False, 'reason': 'start_failed'}
+                        pass_fds = (track.write_fd,)
+                        env_extra = {
+                            EVIDENCE_FD_ENV: str(track.write_fd)}
+                    else:
+                        pass_fds = ()
+                        env_extra = None
                     job = DiagnosticJob(
                         self._slots, request_id, request_id,
-                        list(argv), rows=24, columns=80)
-                    admission = _Admission(name)
+                        list(argv), rows=24, columns=80,
+                        pass_fds=pass_fds, env_extra=env_extra)
+                    admission = _Admission(name, evidence_limit)
+                    admission.track = track
                     self._pending[request_id] = admission
                     self._slots._active[request_id] = job
                     self._slots._active_count += 1
@@ -929,22 +1470,41 @@ class DiagnosticGateway:
             return response if response is not None else {
                 'ok': False, 'reason': 'busy'}
 
+        if track is not None:
+            track.start_capture()
         started = False
         try:
             started = job._start()
         except Exception:  # noqa: BLE001 - PTY/thread exhaustion must not strand a slot
             started = False
+        finally:
+            # The parent keeps its own copy of the evidence write end; close
+            # it so the capture side observes EOF when the child exits.
+            if track is not None and track.write_fd >= 0:
+                try:
+                    os.close(track.write_fd)
+                except OSError:
+                    pass
+                track.write_fd = -1
         if not started:
             with self._state_lock:
                 self._pending.pop(request_id, None)
             with self._slots._cond:
                 if self._slots._active.pop(request_id, None) is not None:
                     self._slots._active_count -= 1
+            if track is not None:
+                # Start failure withdraws the evidence reservation entirely.
+                track.request_stop()
+                track.join_capture(timeout=2.0)
+                track.discard_spool()
+                with self._state_lock:
+                    self._ev_reserved -= track.limit
             response = {'ok': False, 'reason': 'start_failed'}
             admission.settle(response)
             return response
 
-        record = _Record(request_id, name, generation, job, job._child.pid)
+        record = _Record(request_id, name, evidence_limit, generation, job,
+                         job._child.pid, evidence=track)
         receipt = {'ok': True, 'generation': generation, 'pid': record.pid}
         with self._state_lock:
             self._records[request_id] = record

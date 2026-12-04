@@ -499,13 +499,18 @@ class DiagnosticJob:
     RUNNING = 'running'
     FINISHED = 'finished'
 
-    def __init__(self, batch, job_id, target, command, rows, columns):
+    def __init__(self, batch, job_id, target, command, rows, columns,
+                 pass_fds=(), env_extra=None):
         self._batch = batch
         self.job_id = job_id
         self.target = target
         self._command = command
         self._rows = rows
         self._columns = columns
+        # Extra descriptors kept open across the exec (e.g. the diagnostic
+        # evidence pipe write end) and environment additions for the child.
+        self._pass_fds = tuple(pass_fds)
+        self._env_extra = dict(env_extra or {})
         self._cond = threading.Condition()
         self._state = self.QUEUED
         self._cancel_requested = False
@@ -615,6 +620,10 @@ class DiagnosticJob:
             tty.setraw(slave)
             ioctl(slave, termios.TIOCSWINSZ, size)
             os.set_blocking(master, False)
+            child_env = None
+            if self._env_extra:
+                child_env = dict(os.environ)
+                child_env.update(self._env_extra)
             try:
                 child = subprocess.Popen(
                     self._command,
@@ -623,6 +632,8 @@ class DiagnosticJob:
                     stderr=slave,
                     close_fds=True,
                     start_new_session=True,
+                    pass_fds=self._pass_fds,
+                    env=child_env,
                 )
             except (OSError, ValueError, subprocess.SubprocessError):
                 child = None

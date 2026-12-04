@@ -66,7 +66,11 @@ class BatchCase(unittest.TestCase):
         # with the batch_worker.py path. A substring check would false-match
         # unrelated shells whose command line merely mentions the file name.
         own = os.getpid()
-        worker_name = os.path.basename(WORKER[1])
+        # WORKER = [interpreter, '-B', <batch_worker.py path>]; the script
+        # path is index 2. Using WORKER[1] ('-B') made the suffix match every
+        # ``python3 -B`` invocation (including a surrounding ``timeout``
+        # parent whose argv contains a separate '-B' part), a false leftover.
+        worker_name = os.path.basename(WORKER[2])
 
         def survivors():
             found = []
