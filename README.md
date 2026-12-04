@@ -154,6 +154,88 @@ with JobControlTerminal() as term:
 
 The demo continues by starting `B` on the same console (it sees the initial mode and only the line sent to it, then exits `-SIGINT` on Ctrl-C), resuming `A` (same PID, its own saved `VINTR`, so Ctrl-C is ordinary input and only Ctrl-] ends it), and finally showing an `exec_failed` candidate that leaves the console undisturbed.
 
+## Hot-reloadable local diagnostic gateway with terminal_gateway.py
+
+`DiagnosticGateway(directory, commands, *, max_running=2, output_limit=4096)` lets the duty system run trusted diagnostics through one Unix stream socket at `gateway.address` (the fixed path `directory/gateway.sock`); new and old clients use that same path for the whole instance lifetime. The caller supplies a command table of 1–32 exact names mapped to argv lists, validated with the same label/argv rules as `DiagnosticBatch` (name and `request_id`: 1–64 character strings; argv: 1–32 non-empty strings of at most 4096 characters without NUL). `max_running` (1–8) is the global PTY slot budget shared by every generation, and `output_limit` (1–65,536) is the per-diagnostic retained tail. Only same-uid local peers are accepted (`AF_UNIX` plus `SO_PEERCRED`).
+
+Each socket connection carries one UTF-8 JSON object and one newline (frame at most 4096 bytes including the newline) and receives one framed object before closing:
+
+- `{'op': 'submit', 'request_id': ..., 'name': ...}` succeeds with `{'ok': true, 'generation': int, 'pid': int}`, where `pid` is the **diagnostic** process. A repeated `(request_id, name)` replays the original receipt even when the name has left the current command table or the diagnostic has already exited; the same id with a different name returns `id_conflict`. For a new id the checks run in the prescribed order: `unknown_name` (the current generation's table) → `capacity` (at most 64 retained records) → `busy` (all global slots held) → `start_failed` (the argv cannot be executed). Every failure is `{'ok': false, 'reason': ...}` and keeps neither the id nor a slot, so the request can be retried. A frame that is not a valid request, has wrong types/keys, or is too long gets `invalid_request` and starts nothing.
+- `{'op': 'status', 'request_id': ...}` returns `unknown_request` for an unknown id, or `{'ok': true, 'generation', 'pid', 'state': 'running'}`; once finalized it adds `state: 'finished'`, the real `exit_code` (negative signal number), `output_b64` (standard Base64 of the last `output_limit` bytes of the original raw 24×80 PTY, each captured byte counted once) and `dropped_bytes`. The result is published and the global slot released only after the child exit is obtained and reaped, the PTY tail is drained and the session closed; records stay readable repeatedly.
+
+`gateway.active()` returns `{'generation': int, 'pid': int}` for the current real **control process** (initial generation 1). `gateway.replace(commands, *, probe, timeout=2)` starts an actual new candidate control process; that candidate runs the trusted `probe` argv exactly once (the timeout uses the `DiagnosticBatch` finite 0–30 second range and is counted from candidate launch). A zero probe exit publishes the candidate: the old control process is shut down, truly exited and reaped, and only then does the candidate bind the same socket path, and the call returns the new `{'generation', 'pid'}`. While the probe is pending the old generation keeps serving submissions/queries and its diagnostics keep capturing. A probe that cannot execute or exits non-zero raises `GatewayUpdateError('probe_failed', candidate_pid=<started candidate pid>)`; a deadline miss raises `GatewayUpdateError('probe_timeout', candidate_pid=...)`; a candidate that itself fails to launch raises `GatewayUpdateError('start_failed', candidate_pid=None)`. On failure the old generation, its PID and the socket address are unchanged and the candidate and probe processes are reclaimed before the error is raised. Every legal attempt allocates the next generation number (failures consume it too); at most the initial generation plus 8 attempts are allowed. Diagnostics accepted by a retired generation keep their original PID, PTY and progress, and their slots count against the shared `max_running` until they finish teardown; upgrades never wait for running diagnostics. The gateway is a context manager with an idempotent `close()` that terminates and reaps all diagnostics, probes and control processes and removes the socket file.
+
+Minimal runnable example (`python3 -B demo_gateway.py`):
+
+```python
+import base64, json, socket, sys, tempfile, time
+from terminal_gateway import DiagnosticGateway
+
+PY = sys.executable
+
+def call(address, payload):
+    s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+    s.settimeout(15)
+    s.connect(address)
+    s.sendall(json.dumps(payload).encode() + b'\n')
+    buf = b''
+    while b'\n' not in buf:
+        chunk = s.recv(65536)
+        if not chunk:
+            break
+        buf += chunk
+    s.close()
+    return json.loads(buf.split(b'\n', 1)[0])
+
+def submit_retry(address, request_id, name):
+    # A client may disconnect before reading the receipt; retrying the same
+    # (id, name) is safe: the gateway replays the original acceptance.
+    for _ in range(5):
+        try:
+            return call(address, {'op': 'submit', 'request_id': request_id,
+                                 'name': name})
+        except OSError:
+            time.sleep(0.1)
+    raise RuntimeError('gateway unreachable')
+
+with DiagnosticGateway(tempfile.mkdtemp(prefix='gw-example-'),
+                       {'ping': [PY, '-B', '-c', 'print("pong-v1")']},
+                       max_running=2, output_limit=4096) as gw:
+    print(gw.active())                       # {'generation': 1, 'pid': <control pid>}
+    receipt = submit_retry(gw.address, 'ping-1', 'ping')
+    print(receipt)                           # {'ok': True, 'generation': 1, 'pid': <diag pid>}
+    while True:
+        st = call(gw.address, {'op': 'status', 'request_id': 'ping-1'})
+        if st['state'] == 'finished':
+            print(base64.b64decode(st['output_b64']))   # b'pong-v1\n'
+            break
+        time.sleep(0.02)
+
+    gw.replace({'ping': [PY, '-B', '-c', 'print("pong-v2-new-table")']},
+               probe=[PY, '-B', '-c', 'import sys; print("probe ok"); sys.exit(0)'],
+               timeout=5)
+    print(submit_retry(gw.address, 'ping-1', 'ping'))
+    # Same original receipt: {'ok': True, 'generation': 1, 'pid': <original diag pid>}
+    print(submit_retry(gw.address, 'ping-2', 'ping')['generation'])  # 2
+
+print('socket removed:', not __import__('os').path.exists(gw.address))
+```
+
+Expected output (PIDs vary):
+
+```text
+{'generation': 1, 'pid': 12345}
+{'ok': True, 'generation': 1, 'pid': 12360}
+b'pong-v1\n'
+probe ok
+{'generation': 2, 'pid': 12401}
+{'ok': True, 'generation': 1, 'pid': 12360}
+2
+gateway closed; socket file removed: True
+```
+
+The full acceptance scenario — a probe fixture parked on ready/release files, a write-and-disconnect legacy submit confirmed by its startup record, a non-zero probe ending in `probe_failed` with the candidate reaped and the active generation unchanged, a successful upgrade with a duplicate resend while the candidate is parked, a real 128 KiB PTY burst captured during the probe, post-switch `unknown_name`/`busy`/`id_conflict` checks, the legacy tail with exit 7 and exact `dropped_bytes`, and close cleanup — is in `test_terminal_gateway.py` with the `gateway_fixture.py` local fixtures.
+
 ## Run locally
 
 Python 3.9+ with the standard library. `TerminalSession` and `TerminalRelay` work on a POSIX system providing `/dev/ptmx` or the platform equivalent; `DiagnosticBatch` and `JobControlTerminal` are Linux interfaces and additionally use `/proc`/a controlling-terminal session. The demos start included synthetic workers that check their terminals and report their actual viewport.
@@ -166,6 +248,13 @@ python3 -m venv .venv
 .venv/bin/python -B demo_relay.py
 .venv/bin/python -B demo_batch.py
 .venv/bin/python -B demo_job_control.py
+.venv/bin/python -B demo_gateway.py
+```
+
+The gateway suite can also be run on its own:
+
+```sh
+python3 -B -m unittest test_terminal_gateway -v
 ```
 
 Expected `demo.py` output:
